@@ -8,7 +8,6 @@ import {
   CommandResponseSchema,
   ConnectionDetailsSchema,
   CONSUMED_LEAF_PATHS,
-  DeviceCodeSchema,
   FullStatusPushSchema,
   isConsumedAncestorPath,
   NEO_PATHS,
@@ -95,17 +94,6 @@ describe('neo schemas', () => {
     const raw = fixture('rest-status')
     delete raw.lastKnownState.UserAirconSettings
     expect(() => StatusResponseSchema.parse(raw)).toThrow(/UserAirconSettings/)
-  })
-
-  it('parses a device code response', () => {
-    expect(DeviceCodeSchema.parse({
-      device_code: 'd',
-      user_code: 'ABCD-EFGH',
-      verification_uri: 'https://x/connect',
-      verification_uri_complete: 'https://x/connect?userCode=ABCD-EFGH',
-      interval: 5,
-      expires_in: 1800,
-    }).user_code).toBe('ABCD-EFGH')
   })
 
   it('parses a token response without a refresh token', () => {

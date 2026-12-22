@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Removed the unused OAuth2 device-code flow and schema from runtime authentication (`NeoAuth`), leaving the Homebridge settings UI server as the sole owner of interactive account linking.
 - Raised the declared Node.js 22 engine floor to `^22.12.0 || ^24 || ^26` to match Homebridge 2.5's runtime requirement.
 - Consolidated the HomeKit accessory test harnesses into a shared fake HAP test adapter and removed all remaining runtime value imports from `homebridge` in the test suite.
 

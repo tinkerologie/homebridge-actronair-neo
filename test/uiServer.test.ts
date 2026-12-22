@@ -97,9 +97,33 @@ describe('homebridge-ui server', () => {
 
   describe('device-code response validation', () => {
     it('passes a well-formed response through', async () => {
-      stubDeviceCode(DEVICE_CODE)
+      const fetchImpl = vi.fn(async () => new Response(JSON.stringify(DEVICE_CODE), { status: 200 }))
+      vi.stubGlobal('fetch', fetchImpl)
       const { default: server } = await import('../homebridge-ui/server.js')
       await expect(server.requestDeviceCode('client-1')).resolves.toEqual(DEVICE_CODE)
+      const body = (fetchImpl.mock.calls[0] as unknown as [string, RequestInit])[1].body as URLSearchParams
+      expect(body.get('client_id')).toBe('client-1')
+      expect(body.get('scope')).toBe('read write')
+      // Sending grant_type on the device-code request returns an ASP.NET HTML error
+      // page, not JSON, against the live API — it must never be sent here.
+      expect(body.get('grant_type')).toBeNull()
+    })
+
+    it('rejects with an error when the cloud returns a non-200 status starting linking', async () => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 503 })))
+      const { default: server } = await import('../homebridge-ui/server.js')
+      await expect(server.requestDeviceCode('client-1')).rejects.toThrow(/HTTP 503/)
+    })
+
+    it('accepts a verification URI on the apex ActronAir domain', async () => {
+      const apex = {
+        ...DEVICE_CODE,
+        verification_uri: 'https://actronair.com.au/device',
+        verification_uri_complete: 'https://actronair.com.au/device?code=ABCD-1234',
+      }
+      stubDeviceCode(apex)
+      const { default: server } = await import('../homebridge-ui/server.js')
+      await expect(server.requestDeviceCode('client-1')).resolves.toEqual(apex)
     })
 
     it.each([
@@ -122,8 +146,11 @@ describe('homebridge-ui server', () => {
       await expect(server.requestDeviceCode('client-1')).rejects.toThrow(/unexpected response/i)
     })
 
-    it('drops a non-https verification_uri_complete but keeps a valid verification_uri', async () => {
-      stubDeviceCode({ ...DEVICE_CODE, verification_uri_complete: 'javascript:alert(1)' })
+    it.each([
+      ['javascript:', 'javascript:alert(1)'],
+      ['off-domain https', 'https://evil.example/device?code=ABCD-1234'],
+    ])('drops a %s verification_uri_complete but keeps a valid verification_uri', async (_label, uri) => {
+      stubDeviceCode({ ...DEVICE_CODE, verification_uri_complete: uri })
       const { default: server } = await import('../homebridge-ui/server.js')
       const code = await server.requestDeviceCode('client-1')
       expect(code.verification_uri_complete).toBeUndefined()
@@ -233,6 +260,38 @@ describe('homebridge-ui server', () => {
       const { default: server } = await import('../homebridge-ui/server.js')
       const result = await server.pollToken({ deviceCode: 'dc' })
       expect(result).toEqual({ state: 'authorised', refreshToken: 'r' })
+    })
+
+    it('reports pending on authorization_pending and sets slowDown on slow_down', async () => {
+      let calls = 0
+      vi.stubGlobal('fetch', vi.fn(async () => {
+        calls++
+        return new Response(JSON.stringify({
+          error: calls === 1
+            ? 'authorization_pending'
+            : 'slow_down',
+        }), { status: 400 })
+      }))
+      const { default: server } = await import('../homebridge-ui/server.js')
+      await expect(server.pollToken({ deviceCode: 'dc' })).resolves.toEqual({ state: 'pending', slowDown: false })
+      await expect(server.pollToken({ deviceCode: 'dc' })).resolves.toEqual({ state: 'pending', slowDown: true })
+    })
+
+    it.each([
+      [
+        'OAuth error code',
+        new Response(JSON.stringify({ error: 'expired_token' }), { status: 400 }),
+        'expired_token',
+      ],
+      [
+        'non-JSON server error',
+        new Response('error', { status: 502 }),
+        'HTTP 502',
+      ],
+    ])('reports failed on %s during polling', async (_label, response, expectedError) => {
+      vi.stubGlobal('fetch', vi.fn(async () => response))
+      const { default: server } = await import('../homebridge-ui/server.js')
+      await expect(server.pollToken({ deviceCode: 'dc' })).resolves.toEqual({ state: 'failed', error: expectedError })
     })
   })
 

@@ -563,15 +563,6 @@ export const AcSystemsSchema = z.looseObject({
   }),
 })
 
-export const DeviceCodeSchema = z.looseObject({
-  device_code: z.string(),
-  user_code: z.string(),
-  verification_uri: z.string(),
-  verification_uri_complete: z.string().optional(),
-  interval: z.number().int().positive().default(5),
-  expires_in: z.number().int().positive().default(1800),
-})
-
 /** Refresh does NOT return a new refresh_token, so it is optional. */
 export const TokenSchema = z.looseObject({
   access_token: z.string(),
