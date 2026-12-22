@@ -1,3 +1,7 @@
+import type { MatterAccessory, MatterAPI } from 'homebridge'
+import type { MatterBridgeHost } from './types.js'
+import { matterClusterNames, matterEnums, pushClusterState } from './types.js'
+
 /**
  * Thermostat cluster limits, in Matter's 0.01°C units.
  *
@@ -72,11 +76,6 @@ export function clampSetpoint(celsius: number, range: CentiRange): number {
   return Math.min(Math.max(centi(celsius), range.min), range.max)
 }
 
-/** A 0.01°C range as °C. */
-export function toCelsius(range: CentiRange): { min: number, max: number } {
-  return { min: range.min / 100, max: range.max / 100 }
-}
-
 type LimitAttributes = ThermostatLimits['attributes']
 
 /**
@@ -85,6 +84,17 @@ type LimitAttributes = ThermostatLimits['attributes']
  * so every value is checked before use.
  */
 export type CachedThermostatAttributes = Partial<Record<keyof LimitAttributes, unknown>>
+
+/**
+ * Reads cached thermostat limit attributes from a restored or previously registered accessory.
+ */
+export function extractCachedThermostatAttributes(
+  accessory: MatterAccessory | undefined,
+  matter?: MatterAPI,
+): CachedThermostatAttributes | undefined {
+  const clusterName = matterClusterNames(matter).thermostat
+  return accessory?.clusters?.[clusterName] as CachedThermostatAttributes | undefined
+}
 
 /**
  * The limit attributes to write when an endpoint outlives its build, or undefined when it already
@@ -103,4 +113,77 @@ export function changedLimits(previous: CachedThermostatAttributes | undefined, 
   return same
     ? undefined
     : { ...next }
+}
+
+/**
+ * Builds an initial Thermostat cluster state with all setpoints strictly clamped into
+ * the declared limits so Homebridge 2.6+ / matter.js accept it without adjustment warnings.
+ */
+export function buildThermostatClusterState(options: {
+  matter: MatterAPI
+  systemMode: number
+  heatSetpointC: number
+  coolSetpointC: number
+  localTemperatureC: number | undefined
+  limits: ThermostatLimits
+}) {
+  const enums = matterEnums(options.matter)
+  return {
+    systemMode: options.systemMode,
+    occupiedHeatingSetpoint: clampSetpoint(options.heatSetpointC, options.limits.heat),
+    occupiedCoolingSetpoint: clampSetpoint(options.coolSetpointC, options.limits.cool),
+    localTemperature: options.localTemperatureC !== undefined
+      ? centi(options.localTemperatureC)
+      : null,
+    ...options.limits.attributes,
+    minSetpointDeadBand: 0,
+    controlSequenceOfOperation: enums.controlSequence.CoolingAndHeating,
+  }
+}
+
+export interface ThermostatStatePatch {
+  systemMode?: number
+  heatSetpointC?: number
+  coolSetpointC?: number
+  /** `number` -> centidegrees; `null` -> explicit null; `undefined` -> omitted from update. */
+  localTemperatureC?: number | null
+}
+
+/**
+ * Pushes a Thermostat cluster state update in a single atomic transaction. When `restoredFrom`
+ * is provided (for a restored or updated endpoint), any changed limit attributes are folded into
+ * the exact same `updateAccessoryState` write as the setpoints.
+ */
+export function pushThermostatState(options: {
+  host: Pick<MatterBridgeHost, 'api' | 'log'>
+  uuid: string
+  limits: ThermostatLimits
+  patch: ThermostatStatePatch
+  restoredFrom?: CachedThermostatAttributes
+  label: string
+}): void {
+  const update: Record<string, unknown> = {}
+  const { patch, limits, restoredFrom } = options
+
+  if (patch.systemMode !== undefined)
+    update.systemMode = patch.systemMode
+  if (patch.heatSetpointC !== undefined)
+    update.occupiedHeatingSetpoint = clampSetpoint(patch.heatSetpointC, limits.heat)
+  if (patch.coolSetpointC !== undefined)
+    update.occupiedCoolingSetpoint = clampSetpoint(patch.coolSetpointC, limits.cool)
+  if (patch.localTemperatureC !== undefined) {
+    update.localTemperature = patch.localTemperatureC === null
+      ? null
+      : centi(patch.localTemperatureC)
+  }
+
+  // Limits ride in the same write as the setpoints: one transaction, nothing to race.
+  if (restoredFrom)
+    Object.assign(update, changedLimits(restoredFrom, limits.attributes))
+
+  if (Object.keys(update).length === 0)
+    return
+
+  const cluster = matterClusterNames(options.host.api.matter).thermostat
+  pushClusterState(options.host, options.uuid, cluster, update, options.label)
 }

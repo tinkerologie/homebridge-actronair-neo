@@ -1,19 +1,20 @@
 import type { MatterAccessory } from 'homebridge'
 import type { ModeSwitchMode } from '../neo/controller.js'
-import type { ActronAirNeoPlatform, Discovered } from '../platform.js'
-import type { MatterBinding } from './types.js'
+import type { Discovered } from '../platform.js'
+import type { MatterBinding, MatterBridgeHost } from './types.js'
 import { MODE_SWITCH_PATHS } from '../neo/controller.js'
-import { matterString, runMatterControl } from './types.js'
+import { matterClusterNames, matterString, pushClusterState, runMatterControl } from './types.js'
 
 export type { ModeSwitchMode }
 
 export function buildSwitchMatterAccessory(
-  platform: ActronAirNeoPlatform,
+  host: MatterBridgeHost,
   device: Discovered,
   mode: ModeSwitchMode,
 ): { accessory: MatterAccessory, binding: MatterBinding } {
-  const matter = platform.api.matter!
-  const controller = platform.controller
+  const matter = host.api.matter!
+  const clusters = matterClusterNames(matter)
+  const controller = host.controller
   const uuid = matter.uuid.generate(`matter:${device.id}`)
   const path = MODE_SWITCH_PATHS[mode]
 
@@ -22,23 +23,23 @@ export function buildSwitchMatterAccessory(
     displayName: matterString(device.displayName),
     deviceType: matter.deviceTypes.OnOffSwitch,
     manufacturer: 'Actron',
-    model: matterString(`${platform.capabilities?.model ?? 'ActronAir Neo'} ${mode}`),
-    serialNumber: `${platform.serial}-${mode}`,
+    model: matterString(`${host.capabilities?.model ?? 'ActronAir Neo'} ${mode}`),
+    serialNumber: matterString(`${host.serial}-${mode}`),
     context: { device },
     clusters: {
-      onOff: {
+      [clusters.onOff]: {
         onOff: controller.getModeSwitch(mode),
       },
     },
     handlers: {
-      onOff: {
+      [clusters.onOff]: {
         on: async () => {
-          await runMatterControl(platform, () => controller.setModeSwitch(mode, true))
-          platform.log.debug(`Matter set ${mode} switch -> On`)
+          await runMatterControl(host, () => controller.setModeSwitch(mode, true))
+          host.log.debug(`Matter set ${mode} switch -> On`)
         },
         off: async () => {
-          await runMatterControl(platform, () => controller.setModeSwitch(mode, false))
-          platform.log.debug(`Matter set ${mode} switch -> Off`)
+          await runMatterControl(host, () => controller.setModeSwitch(mode, false))
+          host.log.debug(`Matter set ${mode} switch -> Off`)
         },
       },
     },
@@ -49,11 +50,15 @@ export function buildSwitchMatterAccessory(
     accessory,
     update: (changed: Set<string>) => {
       if (changed.has('*') || changed.has(path)) {
-        platform.api.matter?.updateAccessoryState(uuid, 'onOff', {
-          onOff: controller.getModeSwitch(mode),
-        }).catch((err) => {
-          platform.log.debug(`Failed to update Matter ${mode} switch state: ${(err as Error).message}`)
-        })
+        pushClusterState(
+          host,
+          uuid,
+          clusters.onOff,
+          {
+            onOff: controller.getModeSwitch(mode),
+          },
+          `${mode} switch state`,
+        )
       }
     },
   }

@@ -10,8 +10,6 @@ import type {
 } from 'homebridge'
 import type { DisposableAccessory } from './accessories/disposable.js'
 import type { NeoConfig } from './config.js'
-import type { CachedThermostatAttributes } from './matter/thermostat.js'
-import type { MatterBinding } from './matter/types.js'
 import type { NeoCapabilities } from './neo/capabilities.js'
 import { AfterHoursAccessory } from './accessories/afterHours.js'
 import { MASTER_SERVICE_NAME_SUFFIXES, MasterAccessory } from './accessories/master.js'
@@ -19,7 +17,7 @@ import { ModeSwitchAccessory } from './accessories/modeSwitch.js'
 import { OutdoorTempAccessory } from './accessories/outdoorTemp.js'
 import { ZoneAccessory } from './accessories/zone.js'
 import { parseConfig } from './config.js'
-import { buildMatterAccessory } from './matter/mapping.js'
+import { MatterBridge } from './matter/bridge.js'
 import { NeoAuth, NeoAuthRevokedError } from './neo/auth.js'
 import { deriveCapabilities } from './neo/capabilities.js'
 import { CommandQueue } from './neo/commands.js'
@@ -86,19 +84,10 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
   public readonly Service: typeof Service
   public readonly Characteristic: typeof Characteristic
   public readonly accessories: PlatformAccessory[] = []
-  public readonly matterAccessories: Map<string, MatterAccessory> = new Map()
-  public readonly matterBindings: Map<string, MatterBinding> = new Map()
-  /**
-   * Matter UUIDs registered with Homebridge in *this* session. Homebridge restores cached
-   * Matter endpoints with stub handlers and attaches the plugin's real ones only through
-   * registerPlatformAccessories(); updatePlatformAccessories() merges metadata and never
-   * re-binds handlers. So a cached accessory must be re-registered once per session, and
-   * only an accessory already registered this session may be updated instead.
-   */
-  private readonly matterRegistered = new Set<string>()
   public readonly isMatterSupported: boolean
   public readonly state = new NeoState()
   public readonly cfg: NeoConfig
+  private readonly matterBridge: MatterBridge
 
   public serial = ''
   public commands!: CommandQueue
@@ -137,9 +126,8 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
     for (const warning of this.cfg.warnings)
       this.log.warn(warning)
 
-    this.isMatterSupported = Boolean(
-      this.api.isMatterAvailable?.() && this.api.isMatterEnabled?.() && this.api.matter,
-    )
+    this.matterBridge = new MatterBridge(this)
+    this.isMatterSupported = this.matterBridge.isSupported
     this.log.info(`Matter support: ${this.isMatterSupported ? 'enabled' : 'disabled'}`)
 
     if (this.cfg.refreshToken) {
@@ -160,9 +148,6 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
     this.unsubscribeState = this.state.onChange((changed) => {
       if (changed.has('*') || [...changed].some(path => path.startsWith('UserAirconSettings.EnabledZones')))
         this.commands?.syncEnabledZones(this.state.get<boolean[]>('UserAirconSettings.EnabledZones') ?? [])
-
-      for (const binding of this.matterBindings.values())
-        this.pushMatterState(binding, changed)
     })
 
     this.api.on('didFinishLaunching', () => {
@@ -181,34 +166,8 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
       for (const binding of this.hapBindings.values())
         binding.dispose()
       this.hapBindings.clear()
-      this.matterBindings.clear()
+      this.matterBridge.dispose()
     })
-  }
-
-  /**
-   * Bring an endpoint that outlived its build (restored from cache, or updated in place) up to
-   * date with one full-state push, which also carries any changed thermostat limits in the same
-   * write as the setpoints (see changedLimits()).
-   */
-  private refreshRestoredMatter(uuid: string, previousThermostat: CachedThermostatAttributes | undefined): void {
-    this.pushMatterState(this.matterBindings.get(uuid), new Set(['*']), previousThermostat ?? {})
-  }
-
-  /** Push changed paths to one Matter binding; a failure is logged, never thrown. */
-  private pushMatterState(binding: MatterBinding | undefined, changed: Set<string>, restoredFrom?: CachedThermostatAttributes): void {
-    if (!binding)
-      return
-    const fail = (error: unknown): void => {
-      this.log.error(`Failed to update Matter accessory "${binding.accessory.displayName}": ${(error as Error).message}`)
-    }
-    try {
-      const result = binding.update(changed, restoredFrom)
-      if (result && typeof (result as Promise<unknown>).catch === 'function')
-        (result as Promise<unknown>).catch(fail)
-    }
-    catch (error) {
-      fail(error)
-    }
   }
 
   /** Test seam — lets tests supply a stub REST client. */
@@ -222,8 +181,7 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
   }
 
   configureMatterAccessory(accessory: MatterAccessory): void {
-    this.log.info(`Loading Matter accessory from cache: ${accessory.displayName}`)
-    this.matterAccessories.set(accessory.UUID, accessory)
+    this.matterBridge.configureAccessory(accessory)
   }
 
   async discoverDevices(): Promise<void> {
@@ -374,9 +332,9 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
       this.log.error(`Accessory sync failed: ${(error as Error).message}`)
     }
 
-    if (this.isMatterSupported && !this.shuttingDown) {
+    if (this.matterBridge.isSupported && !this.shuttingDown) {
       try {
-        await this.syncMatterAccessories(discovered)
+        await this.matterBridge.sync(discovered)
       }
       catch (error) {
         this.log.error(`Matter accessory sync failed: ${(error as Error).message}`)
@@ -476,120 +434,6 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
         const index = this.accessories.indexOf(accessory)
         if (index !== -1)
           this.accessories.splice(index, 1)
-      }
-    }
-  }
-
-  private async syncMatterAccessories(discovered: Discovered[]): Promise<void> {
-    const matter = this.api.matter
-    if (!matter || this.shuttingDown)
-      return
-
-    const wanted = new Set<string>()
-    const toRegister: MatterAccessory[] = []
-    const toUpdate: MatterAccessory[] = []
-    const restored: string[] = []
-    /** Limit attributes each endpoint currently holds, captured before they are overwritten. */
-    const previousThermostat = new Map<string, CachedThermostatAttributes | undefined>()
-
-    for (const device of discovered) {
-      // Reserve the identity first so a build failure never unregisters a cached accessory.
-      wanted.add(matter.uuid.generate(`matter:${device.id}`))
-      let built: { accessory: MatterAccessory, binding: MatterBinding }
-      try {
-        built = buildMatterAccessory(this, device)
-      }
-      catch (error) {
-        this.log.error(`Failed to build Matter accessory for "${device.displayName}": ${(error as Error).message}`)
-        continue
-      }
-
-      const { accessory, binding } = built
-      this.matterBindings.set(accessory.UUID, binding)
-
-      const existing = this.matterAccessories.get(accessory.UUID)
-      if (existing)
-        previousThermostat.set(accessory.UUID, existing.clusters?.thermostat as CachedThermostatAttributes | undefined)
-      if (existing && this.matterRegistered.has(accessory.UUID)) {
-        existing.displayName = accessory.displayName
-        existing.deviceType = accessory.deviceType
-        existing.clusters = accessory.clusters
-        existing.handlers = accessory.handlers
-        existing.parts = accessory.parts
-        toUpdate.push(existing)
-      }
-      else {
-        if (existing) {
-          this.log.info(`Restoring Matter accessory from cache: ${accessory.displayName}`)
-          restored.push(accessory.UUID)
-        }
-        toRegister.push(accessory)
-      }
-    }
-
-    if (toRegister.length > 0) {
-      this.log.info(`Registering ${toRegister.length} Matter accessories`)
-      try {
-        await matter.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, toRegister)
-        if (this.shuttingDown)
-          return
-        for (const acc of toRegister) {
-          this.matterAccessories.set(acc.UUID, acc)
-          this.matterRegistered.add(acc.UUID)
-        }
-        // A restored endpoint keeps its cached (pre-restart) cluster values; `clusters` only
-        // seeds a brand-new accessory. Push the live state now, because NeoState already holds
-        // it, so later polls see no diff and would otherwise never correct the stale values.
-        for (const uuid of restored)
-          this.refreshRestoredMatter(uuid, previousThermostat.get(uuid))
-      }
-      catch (error) {
-        for (const acc of toRegister)
-          this.matterBindings.delete(acc.UUID)
-        this.log.error(`Failed to register Matter accessories: ${(error as Error).message}`)
-      }
-    }
-
-    if (this.shuttingDown)
-      return
-
-    if (toUpdate.length > 0) {
-      try {
-        await matter.updatePlatformAccessories(toUpdate)
-        // update() merges metadata only; the endpoint keeps the limits it was registered with.
-        for (const acc of toUpdate) {
-          if (this.shuttingDown)
-            return
-          this.refreshRestoredMatter(acc.UUID, previousThermostat.get(acc.UUID))
-        }
-      }
-      catch (error) {
-        this.log.error(`Failed to update Matter accessories: ${(error as Error).message}`)
-      }
-    }
-
-    if (this.shuttingDown)
-      return
-
-    const stale: MatterAccessory[] = []
-    for (const [uuid, acc] of this.matterAccessories.entries()) {
-      if (!wanted.has(uuid)) {
-        stale.push(acc)
-      }
-    }
-
-    if (stale.length > 0) {
-      this.log.info(`Removing ${stale.length} Matter accessories that are no longer present`)
-      try {
-        await matter.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, stale)
-        for (const acc of stale) {
-          this.matterAccessories.delete(acc.UUID)
-          this.matterBindings.delete(acc.UUID)
-          this.matterRegistered.delete(acc.UUID)
-        }
-      }
-      catch (error) {
-        this.log.error(`Failed to unregister stale Matter accessories: ${(error as Error).message}`)
       }
     }
   }

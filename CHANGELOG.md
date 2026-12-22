@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Extracted bridged Matter accessory tracking, single-session cache restoration, atomic thermostat limit-plus-setpoint state pushes, state-change subscriptions, and device dispatch into a deep `MatterBridge` module (`src/matter/bridge.ts`), deleting the shallow `src/matter/mapping.ts` router and passing cached accessories explicitly into Zone builders. Bridged Matter orchestration now honours Homebridge 2.5+ `isMatterExternalsOnly()` guards without unregistering cached accessories when disabled, and resolves cluster names and enum types safely through `api.matter` with zero runtime `homebridge` imports. (#68)
 - Introduced a shared `NeoHvacController` and typed `NeoControlError` for Master, Fan, Mode Switches (Away, Quiet, Continuous Mode, Turbo), After-Hours, and Zones across HomeKit and Matter, removing the legacy per-protocol command-result assertion helpers. HomeKit adapters translate control errors to HAP service communication failures and Matter adapters translate them to Homebridge 2.5+ `api.matter.status` protocol status errors (falling back safely to standard errors on Homebridge 2.0–2.4). (#67, #73)
 - Removed the unused OAuth2 device-code flow and schema from runtime authentication (`NeoAuth`), leaving the Homebridge settings UI server as the sole owner of interactive account linking.
 - Raised the declared Node.js 22 engine floor to `^22.12.0 || ^24 || ^26` to match Homebridge 2.5's runtime requirement.

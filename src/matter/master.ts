@@ -1,53 +1,34 @@
 import type { MatterAccessory } from 'homebridge'
-import type { ActronAirNeoPlatform, Discovered } from '../platform.js'
-import type { CachedThermostatAttributes } from './thermostat.js'
-import type { MatterBinding } from './types.js'
+import type { Discovered } from '../platform.js'
+import type { CachedThermostatAttributes, ThermostatStatePatch } from './thermostat.js'
+import type { MatterBinding, MatterBridgeHost } from './types.js'
 import { NEO_PATHS } from '../neo/schemas.js'
 import { ClimateMode, FanMode } from '../neo/types.js'
-import { changedLimits, clampSetpoint, thermostatLimits } from './thermostat.js'
-import { matterString, runMatterControl } from './types.js'
+import { buildThermostatClusterState, clampSetpoint, pushThermostatState, thermostatLimits } from './thermostat.js'
+import { matterClusterNames, matterEnums, matterString, pushClusterState, runMatterControl } from './types.js'
 
 type MatterAccessoryPart = NonNullable<MatterAccessory['parts']>[number]
 
-/**
- * Matter Thermostat SystemMode enum values:
- * 0 = Off, 1 = Auto, 3 = Cool, 4 = Heat, 7 = FanOnly
- */
-enum MatterSystemMode {
-  Off = 0,
-  Auto = 1,
-  Cool = 3,
-  Heat = 4,
-  FanOnly = 7,
-}
-
-/**
- * Matter FanControl FanMode enum values:
- * 0 = Off, 1 = Low, 2 = Medium, 3 = High, 5 = Auto
- */
-enum MatterFanMode {
-  Off = 0,
-  Low = 1,
-  Medium = 2,
-  High = 3,
-  Auto = 5,
-}
-
-function resolveFanModeSequence(speeds: FanMode[]): number {
+function resolveFanModeSequence(
+  speeds: FanMode[],
+  sequence: ReturnType<typeof matterEnums>['fanModeSequence'],
+): number {
   const hasAuto = speeds.includes(FanMode.AUTO)
   const hasMed = speeds.includes(FanMode.MEDIUM)
   if (hasAuto) {
-    return hasMed ? 2 /* OffLowMedHighAuto */ : 3 /* OffLowHighAuto */
+    return hasMed ? sequence.OffLowMedHighAuto : sequence.OffLowHighAuto
   }
-  return hasMed ? 0 /* OffLowMedHigh */ : 1 /* OffLowHigh */
+  return hasMed ? sequence.OffLowMedHigh : sequence.OffLowHigh
 }
 
 export function buildMasterMatterAccessory(
-  platform: ActronAirNeoPlatform,
+  host: MatterBridgeHost,
   device: Discovered,
 ): { accessory: MatterAccessory, binding: MatterBinding } {
-  const matter = platform.api.matter!
-  const controller = platform.controller
+  const matter = host.api.matter!
+  const clusters = matterClusterNames(matter)
+  const enums = matterEnums(matter)
+  const controller = host.controller
   const uuid = matter.uuid.generate(`matter:${device.id}`)
 
   const limits = thermostatLimits(
@@ -57,53 +38,46 @@ export function buildMasterMatterAccessory(
   // FanControl's Auto mode is feature-gated: Homebridge only adds the feature for a
   // fanModeSequence offering Auto, and matter.js rejects fanMode Auto without it - at
   // registration that fails the whole endpoint.
-  const fanSpeeds = platform.capabilities?.fanSpeeds ?? []
+  const fanSpeeds = host.capabilities?.fanSpeeds ?? []
   const autoFan = fanSpeeds.includes(FanMode.AUTO)
 
-  function getSystemMode(): MatterSystemMode {
+  function getSystemMode(): number {
     if (!controller.isMasterOn())
-      return MatterSystemMode.Off
+      return enums.systemMode.Off
 
     switch (controller.getMasterClimateMode()) {
       case ClimateMode.HEAT:
-        return MatterSystemMode.Heat
+        return enums.systemMode.Heat
       case ClimateMode.COOL:
-        return MatterSystemMode.Cool
+        return enums.systemMode.Cool
       case ClimateMode.AUTO:
-        return MatterSystemMode.Auto
+        return enums.systemMode.Auto
       case ClimateMode.FAN:
-        return MatterSystemMode.FanOnly
+        return enums.systemMode.FanOnly
       default:
-        return MatterSystemMode.Off
+        return enums.systemMode.Off
     }
   }
 
-  function getFanState(): { fanMode: MatterFanMode, percentSetting: number, percentCurrent: number } {
+  function getFanState(): { fanMode: number, percentSetting: number, percentCurrent: number } {
     if (!controller.isMasterOn()) {
-      return { fanMode: MatterFanMode.Off, percentSetting: 0, percentCurrent: 0 }
+      return { fanMode: enums.fanMode.Off, percentSetting: 0, percentCurrent: 0 }
     }
 
     switch (controller.getBaseFanSpeed()) {
       case FanMode.LOW:
-        return { fanMode: MatterFanMode.Low, percentSetting: 33, percentCurrent: 33 }
+        return { fanMode: enums.fanMode.Low, percentSetting: 33, percentCurrent: 33 }
       case FanMode.MEDIUM:
-        return { fanMode: MatterFanMode.Medium, percentSetting: 66, percentCurrent: 66 }
+        return { fanMode: enums.fanMode.Medium, percentSetting: 66, percentCurrent: 66 }
       case FanMode.HIGH:
-        return { fanMode: MatterFanMode.High, percentSetting: 100, percentCurrent: 100 }
+        return { fanMode: enums.fanMode.High, percentSetting: 100, percentCurrent: 100 }
       case FanMode.AUTO:
       default:
         return autoFan
-          ? { fanMode: MatterFanMode.Auto, percentSetting: 100, percentCurrent: 100 }
-          : { fanMode: MatterFanMode.High, percentSetting: 100, percentCurrent: 100 }
+          ? { fanMode: enums.fanMode.Auto, percentSetting: 100, percentCurrent: 100 }
+          : { fanMode: enums.fanMode.High, percentSetting: 100, percentCurrent: 100 }
     }
   }
-
-  const liveTemp = controller.getMasterTemperature()
-  const initialTemp = liveTemp !== undefined
-    ? Math.round(liveTemp * 100)
-    : null
-  const initialHeatSetpoint = clampSetpoint(controller.getMasterHeatSetpoint() ?? 20, limits.heat)
-  const initialCoolSetpoint = clampSetpoint(controller.getMasterCoolSetpoint() ?? 24, limits.cool)
 
   const parts: MatterAccessoryPart[] = []
 
@@ -114,41 +88,41 @@ export function buildMasterMatterAccessory(
     displayName: matterString(`${device.displayName} Fan`),
     deviceType: matter.deviceTypes.Fan,
     clusters: {
-      fanControl: {
+      [clusters.fanControl]: {
         fanMode: initialFanState.fanMode,
-        fanModeSequence: resolveFanModeSequence(fanSpeeds),
+        fanModeSequence: resolveFanModeSequence(fanSpeeds, enums.fanModeSequence),
         percentSetting: initialFanState.percentSetting,
         percentCurrent: initialFanState.percentCurrent,
         speedMax: 3,
       },
     },
     handlers: {
-      fanControl: {
+      [clusters.fanControl]: {
         fanModeChange: async ({ fanMode }: { fanMode: number }) => {
-          await runMatterControl(platform, async () => {
+          await runMatterControl(host, async () => {
             switch (fanMode) {
-              case MatterFanMode.Off:
+              case enums.fanMode.Off:
                 await controller.turnFanOff()
                 break
-              case MatterFanMode.Low:
+              case enums.fanMode.Low:
                 await controller.setMasterFanSpeed(FanMode.LOW)
                 break
-              case MatterFanMode.Medium:
+              case enums.fanMode.Medium:
                 await controller.setMasterFanSpeed(FanMode.MEDIUM)
                 break
-              case MatterFanMode.High:
+              case enums.fanMode.High:
                 await controller.setMasterFanSpeed(FanMode.HIGH)
                 break
-              case MatterFanMode.Auto:
+              case enums.fanMode.Auto:
               default:
                 await controller.setMasterFanSpeed(FanMode.AUTO)
                 break
             }
           })
-          platform.log.debug(`Matter set Master Fan Mode -> ${fanMode}`)
+          host.log.debug(`Matter set Master Fan Mode -> ${fanMode}`)
         },
         percentSettingChange: async ({ percentSetting }: { percentSetting: number | null }) => {
-          await runMatterControl(platform, async () => {
+          await runMatterControl(host, async () => {
             if (percentSetting === 0) {
               await controller.turnFanOff()
             }
@@ -165,7 +139,7 @@ export function buildMasterMatterAccessory(
               await controller.setMasterFanSpeed(FanMode.HIGH)
             }
           })
-          platform.log.debug(`Matter set Master Fan Percent -> ${percentSetting}`)
+          host.log.debug(`Matter set Master Fan Percent -> ${percentSetting}`)
         },
       },
     },
@@ -181,7 +155,7 @@ export function buildMasterMatterAccessory(
       displayName: matterString(`${device.displayName} Humidity`),
       deviceType: matter.deviceTypes.HumiditySensor,
       clusters: {
-        relativeHumidityMeasurement: {
+        [clusters.relativeHumidityMeasurement]: {
           measuredValue: Math.round(liveHumidity * 100),
         },
       },
@@ -193,55 +167,54 @@ export function buildMasterMatterAccessory(
     displayName: matterString(device.displayName),
     deviceType: matter.deviceTypes.Thermostat,
     manufacturer: 'Actron',
-    model: matterString(platform.capabilities?.model ?? 'ActronAir Neo Master Controller'),
-    serialNumber: platform.serial,
+    model: matterString(host.capabilities?.model ?? 'ActronAir Neo Master Controller'),
+    serialNumber: matterString(host.serial),
     context: { device },
     clusters: {
-      thermostat: {
+      [clusters.thermostat]: buildThermostatClusterState({
+        matter,
         systemMode: getSystemMode(),
-        occupiedHeatingSetpoint: initialHeatSetpoint,
-        occupiedCoolingSetpoint: initialCoolSetpoint,
-        localTemperature: initialTemp,
-        ...limits.attributes,
-        minSetpointDeadBand: 0,
-        controlSequenceOfOperation: 4,
-      },
+        heatSetpointC: controller.getMasterHeatSetpoint() ?? 20,
+        coolSetpointC: controller.getMasterCoolSetpoint() ?? 24,
+        localTemperatureC: controller.getMasterTemperature(),
+        limits,
+      }),
     },
     handlers: {
-      thermostat: {
+      [clusters.thermostat]: {
         systemModeChange: async ({ systemMode }: { systemMode: number }) => {
-          await runMatterControl(platform, async () => {
+          await runMatterControl(host, async () => {
             switch (systemMode) {
-              case MatterSystemMode.Off:
+              case enums.systemMode.Off:
                 await controller.setMasterPower(false)
                 break
-              case MatterSystemMode.Auto:
+              case enums.systemMode.Auto:
                 await controller.setMasterClimateMode(ClimateMode.AUTO, { ensureOn: true })
                 break
-              case MatterSystemMode.Cool:
+              case enums.systemMode.Cool:
                 await controller.setMasterClimateMode(ClimateMode.COOL, { ensureOn: true })
                 break
-              case MatterSystemMode.Heat:
+              case enums.systemMode.Heat:
                 await controller.setMasterClimateMode(ClimateMode.HEAT, { ensureOn: true })
                 break
-              case MatterSystemMode.FanOnly:
+              case enums.systemMode.FanOnly:
                 await controller.setFanOnly(true)
                 break
               default:
-                platform.log.debug(`Matter unsupported systemMode: ${systemMode}`)
+                host.log.debug(`Matter unsupported systemMode: ${systemMode}`)
             }
           })
-          platform.log.debug(`Matter set Master SystemMode -> ${systemMode}`)
+          host.log.debug(`Matter set Master SystemMode -> ${systemMode}`)
         },
         occupiedHeatingSetpointChange: async ({ occupiedHeatingSetpoint }: { occupiedHeatingSetpoint: number }) => {
           const heatTemp = clampSetpoint(occupiedHeatingSetpoint / 100, limits.heat) / 100
-          await runMatterControl(platform, () => controller.setMasterHeatSetpoint(heatTemp))
-          platform.log.debug(`Matter set Master Heating Setpoint -> ${heatTemp}`)
+          await runMatterControl(host, () => controller.setMasterHeatSetpoint(heatTemp))
+          host.log.debug(`Matter set Master Heating Setpoint -> ${heatTemp}`)
         },
         occupiedCoolingSetpointChange: async ({ occupiedCoolingSetpoint }: { occupiedCoolingSetpoint: number }) => {
           const coolTemp = clampSetpoint(occupiedCoolingSetpoint / 100, limits.cool) / 100
-          await runMatterControl(platform, () => controller.setMasterCoolSetpoint(coolTemp))
-          platform.log.debug(`Matter set Master Cooling Setpoint -> ${coolTemp}`)
+          await runMatterControl(host, () => controller.setMasterCoolSetpoint(coolTemp))
+          host.log.debug(`Matter set Master Cooling Setpoint -> ${coolTemp}`)
         },
       },
     },
@@ -253,58 +226,48 @@ export function buildMasterMatterAccessory(
     accessory,
     update: (changed: Set<string>, restoredFrom?: CachedThermostatAttributes) => {
       const all = changed.has('*')
-      const thermostatUpdate: Record<string, unknown> = {}
+      const patch: ThermostatStatePatch = {}
 
       if (all || changed.has(NEO_PATHS.user.isOn) || changed.has(NEO_PATHS.user.mode)) {
-        thermostatUpdate.systemMode = getSystemMode()
+        patch.systemMode = getSystemMode()
       }
       if (all || changed.has(NEO_PATHS.user.heatSetpoint)) {
-        const heat = controller.getMasterHeatSetpoint()
-        if (heat !== undefined)
-          thermostatUpdate.occupiedHeatingSetpoint = clampSetpoint(heat, limits.heat)
+        patch.heatSetpointC = controller.getMasterHeatSetpoint()
       }
       if (all || changed.has(NEO_PATHS.user.coolSetpoint)) {
-        const cool = controller.getMasterCoolSetpoint()
-        if (cool !== undefined)
-          thermostatUpdate.occupiedCoolingSetpoint = clampSetpoint(cool, limits.cool)
+        patch.coolSetpointC = controller.getMasterCoolSetpoint()
       }
       if (all || changed.has(NEO_PATHS.master.liveTemp)) {
-        const temp = controller.getMasterTemperature()
-        thermostatUpdate.localTemperature = temp !== undefined
-          ? Math.round(temp * 100)
-          : null
+        patch.localTemperatureC = controller.getMasterTemperature() ?? null
       }
 
-      // Limits ride in the same write as the setpoints: one transaction, nothing to race.
-      if (restoredFrom)
-        Object.assign(thermostatUpdate, changedLimits(restoredFrom, limits.attributes))
-      if (Object.keys(thermostatUpdate).length > 0) {
-        platform.api.matter?.updateAccessoryState(uuid, 'thermostat', thermostatUpdate).catch((err) => {
-          platform.log.debug(`Failed to update Matter master thermostat state: ${(err as Error).message}`)
-        })
-      }
+      pushThermostatState({
+        host,
+        uuid,
+        limits,
+        patch,
+        restoredFrom,
+        label: 'master thermostat state',
+      })
 
       if (all || changed.has(NEO_PATHS.user.fanMode) || changed.has(NEO_PATHS.user.isOn)) {
-        const fanUpdate = getFanState()
-        platform.api.matter?.updateAccessoryState(uuid, 'fanControl', fanUpdate, 'fan').catch((err) => {
-          platform.log.debug(`Failed to update Matter master fan state: ${(err as Error).message}`)
-        })
+        pushClusterState(host, uuid, clusters.fanControl, getFanState(), 'master fan state', 'fan')
       }
 
       if (hasHumidityPart && (all || changed.has(NEO_PATHS.master.liveHumidity))) {
         const hum = controller.getMasterHumidity()
-        platform.api.matter?.updateAccessoryState(
+        pushClusterState(
+          host,
           uuid,
-          'relativeHumidityMeasurement',
+          clusters.relativeHumidityMeasurement,
           {
             measuredValue: hum !== undefined
               ? Math.round(hum * 100)
               : null,
           },
+          'master humidity state',
           'humidity',
-        ).catch((err) => {
-          platform.log.debug(`Failed to update Matter master humidity state: ${(err as Error).message}`)
-        })
+        )
       }
     },
   }

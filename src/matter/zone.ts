@@ -1,27 +1,23 @@
 import type { MatterAccessory } from 'homebridge'
-import type { ActronAirNeoPlatform, Discovered } from '../platform.js'
-import type { CachedThermostatAttributes } from './thermostat.js'
-import type { MatterBinding } from './types.js'
+import type { Discovered } from '../platform.js'
+import type { CachedThermostatAttributes, ThermostatStatePatch } from './thermostat.js'
+import type { MatterBinding, MatterBridgeHost } from './types.js'
 import { NEO_PATHS, zonePath } from '../neo/schemas.js'
 import { ClimateMode } from '../neo/types.js'
-import { changedLimits, clampSetpoint, thermostatLimits } from './thermostat.js'
-import { matterString, runMatterControl } from './types.js'
+import { buildThermostatClusterState, pushThermostatState, thermostatLimits } from './thermostat.js'
+import { matterClusterNames, matterEnums, matterString, pushClusterState, runMatterControl } from './types.js'
 
 type MatterAccessoryPart = NonNullable<MatterAccessory['parts']>[number]
 
-enum MatterSystemMode {
-  Off = 0,
-  Auto = 1,
-  Cool = 3,
-  Heat = 4,
-}
-
 export function buildZoneMatterAccessory(
-  platform: ActronAirNeoPlatform,
+  host: MatterBridgeHost,
   device: Discovered,
+  cached?: MatterAccessory,
 ): { accessory: MatterAccessory, binding: MatterBinding } {
-  const matter = platform.api.matter!
-  const controller = platform.controller
+  const matter = host.api.matter!
+  const clusters = matterClusterNames(matter)
+  const enums = matterEnums(matter)
+  const controller = host.controller
   const zi = device.zoneIndex!
   const uuid = matter.uuid.generate(`matter:${device.id}`)
 
@@ -37,18 +33,18 @@ export function buildZoneMatterAccessory(
     liveHumidity: zonePath(zi, 'LiveHumidity_pc'),
   }
 
-  function getZoneSystemMode(intent?: boolean): MatterSystemMode {
+  function getZoneSystemMode(intent?: boolean): number {
     if (!controller.isZoneActive(zi, intent))
-      return MatterSystemMode.Off
+      return enums.systemMode.Off
 
     switch (controller.getMasterClimateMode()) {
       case ClimateMode.HEAT:
-        return MatterSystemMode.Heat
+        return enums.systemMode.Heat
       case ClimateMode.COOL:
-        return MatterSystemMode.Cool
+        return enums.systemMode.Cool
       case ClimateMode.AUTO:
       default:
-        return MatterSystemMode.Auto
+        return enums.systemMode.Auto
     }
   }
 
@@ -59,21 +55,16 @@ export function buildZoneMatterAccessory(
       return {
         batPercentRemaining: Math.round(pct * 2), // 0-200 in Matter
         batChargeLevel: pct < 15
-          ? 2
+          ? enums.batChargeLevel.Critical
           : pct < 30
-            ? 1
-            : 0, // 0=Ok, 1=Warning, 2=Critical
+            ? enums.batChargeLevel.Warning
+            : enums.batChargeLevel.Ok,
       }
     }
     return undefined
   }
 
   const liveTemp = controller.getZoneTemperature(zi)
-  const initialTemp = liveTemp !== undefined
-    ? Math.round(liveTemp * 100)
-    : null
-  const initialHeat = clampSetpoint(controller.getZoneHeatSetpoint(zi) ?? 20, limits.heat)
-  const initialCool = clampSetpoint(controller.getZoneCoolSetpoint(zi) ?? 24, limits.cool)
   // Clusters and parts are fixed at registration: update() may only target those added here.
   const batteryState = getBatteryState()
   // A restored endpoint is reused as cached whenever device type, parts and features match
@@ -81,29 +72,27 @@ export function buildZoneMatterAccessory(
   // created and every battery update would fail. Follow the cache: a sensor that joins later
   // gets no battery reading rather than an error on every update. Re-registering to add the
   // cluster would cost the user the accessory's room and automations in their Matter apps.
-  const cached = platform.matterAccessories?.get(uuid)
   const hasPowerSource = batteryState !== undefined
-    && (cached === undefined || cached.clusters?.powerSource !== undefined)
+    && (cached === undefined || cached.clusters?.[clusters.powerSource] !== undefined)
   let hasTemperaturePart = false
   let hasHumidityPart = false
 
   let accessory: MatterAccessory
 
-  if (platform.cfg.zonesAsHeaterCoolers) {
-    const clusters: Record<string, Record<string, unknown>> = {
-      thermostat: {
+  if (host.cfg.zonesAsHeaterCoolers) {
+    const clusterMap: Record<string, Record<string, unknown>> = {
+      [clusters.thermostat]: buildThermostatClusterState({
+        matter,
         systemMode: getZoneSystemMode(),
-        occupiedHeatingSetpoint: initialHeat,
-        occupiedCoolingSetpoint: initialCool,
-        localTemperature: initialTemp,
-        ...limits.attributes,
-        minSetpointDeadBand: 0,
-        controlSequenceOfOperation: 4,
-      },
+        heatSetpointC: controller.getZoneHeatSetpoint(zi) ?? 20,
+        coolSetpointC: controller.getZoneCoolSetpoint(zi) ?? 24,
+        localTemperatureC: liveTemp,
+        limits,
+      }),
     }
 
     if (hasPowerSource && batteryState) {
-      clusters.powerSource = batteryState
+      clusterMap[clusters.powerSource] = batteryState
     }
 
     accessory = {
@@ -111,35 +100,39 @@ export function buildZoneMatterAccessory(
       displayName: matterString(device.displayName),
       deviceType: matter.deviceTypes.Thermostat,
       manufacturer: 'Actron',
-      model: matterString(`${platform.capabilities?.model ?? 'ActronAir Neo'} Zone`),
-      serialNumber: `${platform.serial}-zone-${zi}`,
+      model: matterString(`${host.capabilities?.model ?? 'ActronAir Neo'} Zone`),
+      serialNumber: matterString(`${host.serial}-zone-${zi}`),
       context: { device },
-      clusters,
+      clusters: clusterMap,
       handlers: {
-        thermostat: {
+        [clusters.thermostat]: {
           systemModeChange: async ({ systemMode }: { systemMode: number }) => {
-            const enable = systemMode !== MatterSystemMode.Off
-            await runMatterControl(platform, () => controller.setZoneEnabled(zi, enable))
-            platform.log.debug(`Matter set Zone ${zi} (${device.displayName}) mode -> ${systemMode} (enable: ${enable})`)
-            platform.api.matter?.updateAccessoryState(uuid, 'thermostat', {
-              systemMode: getZoneSystemMode(enable),
-            }).catch((err) => {
-              platform.log.debug(`Failed to reconcile Matter zone ${zi} systemMode: ${(err as Error).message}`)
-            })
+            const enable = systemMode !== enums.systemMode.Off
+            await runMatterControl(host, () => controller.setZoneEnabled(zi, enable))
+            host.log.debug(`Matter set Zone ${zi} (${device.displayName}) mode -> ${systemMode} (enable: ${enable})`)
+            pushClusterState(
+              host,
+              uuid,
+              clusters.thermostat,
+              {
+                systemMode: getZoneSystemMode(enable),
+              },
+              `zone ${zi} systemMode`,
+            )
           },
           occupiedHeatingSetpointChange: async ({ occupiedHeatingSetpoint }: { occupiedHeatingSetpoint: number }) => {
             const target = await runMatterControl(
-              platform,
+              host,
               () => controller.setZoneHeatSetpoint(zi, occupiedHeatingSetpoint / 100),
             )
-            platform.log.debug(`Matter set Zone ${zi} Heating Setpoint -> ${target}`)
+            host.log.debug(`Matter set Zone ${zi} Heating Setpoint -> ${target}`)
           },
           occupiedCoolingSetpointChange: async ({ occupiedCoolingSetpoint }: { occupiedCoolingSetpoint: number }) => {
             const target = await runMatterControl(
-              platform,
+              host,
               () => controller.setZoneCoolSetpoint(zi, occupiedCoolingSetpoint / 100),
             )
-            platform.log.debug(`Matter set Zone ${zi} Cooling Setpoint -> ${target}`)
+            host.log.debug(`Matter set Zone ${zi} Cooling Setpoint -> ${target}`)
           },
         },
       },
@@ -147,14 +140,14 @@ export function buildZoneMatterAccessory(
   }
   else {
     // Switch mode reflects damper enablement directly even when Master is off (matching HAP).
-    const clusters: Record<string, Record<string, unknown>> = {
-      onOff: {
+    const clusterMap: Record<string, Record<string, unknown>> = {
+      [clusters.onOff]: {
         onOff: controller.isZoneEnabled(zi),
       },
     }
 
     if (hasPowerSource && batteryState) {
-      clusters.powerSource = batteryState
+      clusterMap[clusters.powerSource] = batteryState
     }
 
     const parts: MatterAccessoryPart[] = []
@@ -166,7 +159,7 @@ export function buildZoneMatterAccessory(
         displayName: matterString(`${device.displayName} Temperature`),
         deviceType: matter.deviceTypes.TemperatureSensor,
         clusters: {
-          temperatureMeasurement: {
+          [clusters.temperatureMeasurement]: {
             measuredValue: Math.round(liveTemp * 100),
           },
         },
@@ -181,7 +174,7 @@ export function buildZoneMatterAccessory(
         displayName: matterString(`${device.displayName} Humidity`),
         deviceType: matter.deviceTypes.HumiditySensor,
         clusters: {
-          relativeHumidityMeasurement: {
+          [clusters.relativeHumidityMeasurement]: {
             measuredValue: Math.round(liveHumidity * 100),
           },
         },
@@ -193,19 +186,19 @@ export function buildZoneMatterAccessory(
       displayName: matterString(device.displayName),
       deviceType: matter.deviceTypes.OnOffSwitch,
       manufacturer: 'Actron',
-      model: matterString(`${platform.capabilities?.model ?? 'ActronAir Neo'} Zone`),
-      serialNumber: `${platform.serial}-zone-${zi}`,
+      model: matterString(`${host.capabilities?.model ?? 'ActronAir Neo'} Zone`),
+      serialNumber: matterString(`${host.serial}-zone-${zi}`),
       context: { device },
-      clusters,
+      clusters: clusterMap,
       handlers: {
-        onOff: {
+        [clusters.onOff]: {
           on: async () => {
-            await runMatterControl(platform, () => controller.setZoneEnabled(zi, true))
-            platform.log.debug(`Matter set Zone ${zi} (${device.displayName}) -> On`)
+            await runMatterControl(host, () => controller.setZoneEnabled(zi, true))
+            host.log.debug(`Matter set Zone ${zi} (${device.displayName}) -> On`)
           },
           off: async () => {
-            await runMatterControl(platform, () => controller.setZoneEnabled(zi, false))
-            platform.log.debug(`Matter set Zone ${zi} (${device.displayName}) -> Off`)
+            await runMatterControl(host, () => controller.setZoneEnabled(zi, false))
+            host.log.debug(`Matter set Zone ${zi} (${device.displayName}) -> Off`)
           },
         },
       },
@@ -227,84 +220,79 @@ export function buildZoneMatterAccessory(
       if (!all && !enabledChanged && !masterChanged && !sensorChanged && !zoneChanged)
         return
 
-      if (platform.cfg.zonesAsHeaterCoolers) {
-        const update: Record<string, unknown> = {}
+      if (host.cfg.zonesAsHeaterCoolers) {
+        const patch: ThermostatStatePatch = {}
         if (all || enabledChanged || masterChanged) {
-          update.systemMode = getZoneSystemMode()
+          patch.systemMode = getZoneSystemMode()
         }
         if (all || changed.has(paths.heatSetpoint)) {
-          const heat = controller.getZoneHeatSetpoint(zi)
-          if (heat !== undefined)
-            update.occupiedHeatingSetpoint = clampSetpoint(heat, limits.heat)
+          patch.heatSetpointC = controller.getZoneHeatSetpoint(zi)
         }
         if (all || changed.has(paths.coolSetpoint)) {
-          const cool = controller.getZoneCoolSetpoint(zi)
-          if (cool !== undefined)
-            update.occupiedCoolingSetpoint = clampSetpoint(cool, limits.cool)
+          patch.coolSetpointC = controller.getZoneCoolSetpoint(zi)
         }
         if (all || changed.has(paths.liveTemp)) {
-          const currentTemp = controller.getZoneTemperature(zi)
-          update.localTemperature = currentTemp !== undefined
-            ? Math.round(currentTemp * 100)
-            : null
+          patch.localTemperatureC = controller.getZoneTemperature(zi) ?? null
         }
 
-        // Limits ride in the same write as the setpoints: one transaction, nothing to race.
-        if (restoredFrom)
-          Object.assign(update, changedLimits(restoredFrom, limits.attributes))
-        if (Object.keys(update).length > 0) {
-          platform.api.matter?.updateAccessoryState(uuid, 'thermostat', update).catch((err) => {
-            platform.log.debug(`Failed to update Matter zone ${zi} thermostat state: ${(err as Error).message}`)
-          })
-        }
+        pushThermostatState({
+          host,
+          uuid,
+          limits,
+          patch,
+          restoredFrom,
+          label: `zone ${zi} thermostat state`,
+        })
       }
       else {
         // Switch mode
         if (all || enabledChanged) {
-          platform.api.matter?.updateAccessoryState(uuid, 'onOff', {
-            onOff: controller.isZoneEnabled(zi),
-          }).catch((err) => {
-            platform.log.debug(`Failed to update Matter zone ${zi} switch state: ${(err as Error).message}`)
-          })
+          pushClusterState(
+            host,
+            uuid,
+            clusters.onOff,
+            {
+              onOff: controller.isZoneEnabled(zi),
+            },
+            `zone ${zi} switch state`,
+          )
         }
         if (hasTemperaturePart && (all || changed.has(paths.liveTemp))) {
           const currentTemp = controller.getZoneTemperature(zi)
-          platform.api.matter?.updateAccessoryState(
+          pushClusterState(
+            host,
             uuid,
-            'temperatureMeasurement',
+            clusters.temperatureMeasurement,
             {
               measuredValue: currentTemp !== undefined
                 ? Math.round(currentTemp * 100)
                 : null,
             },
+            `zone ${zi} temperature`,
             'temperature',
-          ).catch((err) => {
-            platform.log.debug(`Failed to update Matter zone ${zi} temperature: ${(err as Error).message}`)
-          })
+          )
         }
         if (hasHumidityPart && (all || changed.has(paths.liveHumidity))) {
           const currentHum = controller.getZoneHumidity(zi)
-          platform.api.matter?.updateAccessoryState(
+          pushClusterState(
+            host,
             uuid,
-            'relativeHumidityMeasurement',
+            clusters.relativeHumidityMeasurement,
             {
               measuredValue: currentHum !== undefined
                 ? Math.round(currentHum * 100)
                 : null,
             },
+            `zone ${zi} humidity`,
             'humidity',
-          ).catch((err) => {
-            platform.log.debug(`Failed to update Matter zone ${zi} humidity: ${(err as Error).message}`)
-          })
+          )
         }
       }
 
       if (hasPowerSource && (all || sensorChanged)) {
         const bat = getBatteryState()
         if (bat) {
-          platform.api.matter?.updateAccessoryState(uuid, 'powerSource', bat).catch((err) => {
-            platform.log.debug(`Failed to update Matter zone ${zi} powerSource state: ${(err as Error).message}`)
-          })
+          pushClusterState(host, uuid, clusters.powerSource, bat, `zone ${zi} powerSource state`)
         }
       }
     },

@@ -5,6 +5,7 @@ import { NeoAuthRevokedError } from '../src/neo/auth.js'
 import { NeoMqtt } from '../src/neo/mqtt.js'
 import { NeoCommand } from '../src/neo/types.js'
 import { ActronAirNeoPlatform, sanitizeAccessoryName } from '../src/platform.js'
+import { createFakeMatterHostApi } from './helpers/fakeMatter.js'
 
 vi.mock('../src/accessories/zone.js', () => ({
   ZoneAccessory: vi.fn(),
@@ -45,27 +46,14 @@ vi.mock('../src/neo/mqtt.js', () => ({
 const restStatus = JSON.parse(readFileSync('test/fixtures/rest-status.json', 'utf8'))
 const systems = JSON.parse(readFileSync('test/fixtures/ac-systems.json', 'utf8'))
 
-function makeApi(options: { matterEnabled?: boolean } = {}) {
+function makeApi(options: { matterEnabled?: boolean, matterExternalsOnly?: boolean } = {}) {
   const handlers: Record<string, () => void> = {}
-  const matterMock = options.matterEnabled
-    ? {
-        uuid: {
-          generate: (s: string) => `matter-uuid-${s}`,
-        },
-        deviceTypes: {
-          Thermostat: { name: 'Thermostat' },
-          Fan: { name: 'Fan' },
-          HumiditySensor: { name: 'HumiditySensor' },
-          TemperatureSensor: { name: 'TemperatureSensor' },
-          OnOffSwitch: { name: 'OnOffSwitch' },
-          WaterValve: { name: 'WaterValve' },
-        },
-        registerPlatformAccessories: vi.fn().mockResolvedValue(undefined),
-        unregisterPlatformAccessories: vi.fn().mockResolvedValue(undefined),
-        updatePlatformAccessories: vi.fn().mockResolvedValue(undefined),
-        updateAccessoryState: vi.fn().mockResolvedValue(undefined),
-      }
-    : undefined
+  const enabled = Boolean(options.matterEnabled)
+  const { api: matterHost } = createFakeMatterHostApi({
+    available: enabled,
+    enabled,
+    externalsOnly: options.matterExternalsOnly ?? false,
+  })
 
   return {
     hap: {
@@ -89,9 +77,10 @@ function makeApi(options: { matterEnabled?: boolean } = {}) {
     registerPlatformAccessories: vi.fn(),
     unregisterPlatformAccessories: vi.fn(),
     updatePlatformAccessories: vi.fn(),
-    isMatterAvailable: vi.fn().mockReturnValue(Boolean(options.matterEnabled)),
-    isMatterEnabled: vi.fn().mockReturnValue(Boolean(options.matterEnabled)),
-    matter: matterMock,
+    isMatterAvailable: matterHost.isMatterAvailable,
+    isMatterEnabled: matterHost.isMatterEnabled,
+    isMatterExternalsOnly: matterHost.isMatterExternalsOnly,
+    matter: matterHost.matter,
     handlers,
   } as never
 }
@@ -197,27 +186,24 @@ describe('actronAirNeoPlatform', () => {
       expect(getStatus).not.toHaveBeenCalled()
   })
 
-  it('does not start discovery or notify platform bindings after shutdown', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo' } as never, api)
+  it('does not start discovery or notify Matter bindings after shutdown', async () => {
+    const api = makeApi({ matterEnabled: true })
+    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', refreshToken: 'rt' } as never, api)
     const getSystems = vi.fn(async () => systems)
     p.injectForTest({
       getSystems,
       getStatus: async () => restStatus,
     } as never)
-    p.state.replace(restStatus.lastKnownState)
-    const update = vi.fn()
-    p.matterBindings.set('binding', {
-      uuid: 'binding',
-      accessory: { displayName: 'Binding' } as never,
-      update,
-    })
+    await p.discoverDevices()
+    getSystems.mockClear()
+    api.matter.updateAccessoryState.mockClear()
+
     api.handlers.shutdown()
     await p.discoverDevices()
     p.state.applyDelta({ 'UserAirconSettings.isOn': !restStatus.lastKnownState.UserAirconSettings.isOn })
+
     expect(getSystems).not.toHaveBeenCalled()
-    expect(update).not.toHaveBeenCalled()
-    expect(p.matterBindings.size).toBe(0)
+    expect(api.matter.updateAccessoryState).not.toHaveBeenCalled()
   })
 
   it('logs config warnings at startup (e.g. a clamped refreshInterval)', () => {
@@ -360,31 +346,6 @@ describe('actronAirNeoPlatform', () => {
     await p.discoverDevices()
     expect(getStatus).toHaveBeenCalledTimes(1)
     expect(p.serial).toBe('')
-  })
-
-  it.each([
-    [
-      'throws',
-      () => {
-        throw new Error('sync boom')
-      },
-      /sync boom/,
-    ],
-    [
-      'rejects',
-      () => Promise.reject(new Error('async boom')),
-      /async boom/,
-    ],
-  ])('logs (never throws) when a Matter binding update %s', async (_label, update, message) => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x' } as never, api)
-    p.matterBindings.set('u', {
-      uuid: 'u',
-      accessory: { displayName: 'Thermo' },
-      update: vi.fn(update),
-    } as never)
-    expect(() => p.state.replace(restStatus.lastKnownState)).not.toThrow()
-    await vi.waitFor(() => expect(log.error).toHaveBeenCalledWith(expect.stringMatching(message)))
   })
 
   it('does not start when no account is linked', async () => {
@@ -1245,187 +1206,6 @@ describe('actronAirNeoPlatform', () => {
   })
 
   describe('matter integration', () => {
-    it.each(['register', 'update'])('stops later Matter stages if shutdown happens during %s', async (stage) => {
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo' } as never, api)
-      const cached = { UUID: 'matter-uuid-matter:neo000000', displayName: 'Master', context: {} } as never
-      const stale = { UUID: 'stale', displayName: 'Removed', context: {} } as never
-      p.configureMatterAccessory(cached)
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
-      // Update only happens for accessories already registered this session, so reaching
-      // that stage needs one completed discovery first.
-      if (stage === 'update')
-        await p.discoverDevices()
-      p.configureMatterAccessory(stale)
-      const operation = stage === 'register'
-        ? api.matter.registerPlatformAccessories
-        : api.matter.updatePlatformAccessories
-      let release!: () => void
-      operation.mockImplementationOnce(() => new Promise<void>((resolve) => {
-        release = resolve
-      }))
-      const discovery = p.discoverDevices()
-      await vi.waitFor(() => expect(operation).toHaveBeenCalledOnce())
-      const trackedBeforeShutdown = p.matterAccessories.size
-      api.handlers.shutdown()
-      release()
-      await discovery
-      if (stage === 'register')
-        expect(api.matter.updatePlatformAccessories).not.toHaveBeenCalled()
-      expect(p.matterAccessories.size).toBe(trackedBeforeShutdown)
-      expect(p.matterBindings.size).toBe(0)
-      expect(api.matter.unregisterPlatformAccessories).not.toHaveBeenCalled()
-    })
-
-    it('moves a restored thermostat from its cached limits to the new ones in one write matter.js accepts', async () => {
-      // Homebridge keeps a restored endpoint's cached limit attributes. matter.js (ThermostatServer)
-      // rejects a user-limit write outside the current absolute limits, and an absolute-limit write
-      // that no longer nests the current user limits. These are the limits 1.3.2 could have cached:
-      // heat capped at 26 and cool floored at 20, both narrower than this unit's 16-30.
-      const cachedLimits = {
-        absMinHeatSetpointLimit: 700,
-        absMaxHeatSetpointLimit: 2600,
-        minHeatSetpointLimit: 1000,
-        maxHeatSetpointLimit: 2600,
-        absMinCoolSetpointLimit: 2000,
-        absMaxCoolSetpointLimit: 3200,
-        minCoolSetpointLimit: 2000,
-        maxCoolSetpointLimit: 3200,
-      }
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-      p.configureMatterAccessory({
-        UUID: 'matter-uuid-matter:neo000000',
-        displayName: 'Old',
-        context: {},
-        clusters: {
-          thermostat: { ...cachedLimits },
-        },
-      } as never)
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
-
-      await p.discoverDevices()
-
-      const writes = api.matter.updateAccessoryState.mock.calls
-        .filter((call: unknown[]) => call[0] === 'matter-uuid-matter:neo000000' && call[1] === 'thermostat')
-        .map((call: unknown[]) => call[2] as Record<string, number>)
-      // Homebridge's updateAccessoryState() only emits an event, so separate writes are not
-      // ordered: the limits must travel in the same write as the setpoints. matter.js validates a
-      // write as one transaction, checking the result against its invariants at commit.
-      const limitWrites = writes.filter(w => Object.keys(w).some(k => k.endsWith('SetpointLimit')))
-      expect(limitWrites).toHaveLength(1)
-      const endpoint: Record<string, number> = {
-        ...cachedLimits,
-        ...limitWrites[0],
-      }
-      for (const scope of ['Heat', 'Cool']) {
-        expect(endpoint[`absMin${scope}SetpointLimit`]).toBeLessThanOrEqual(endpoint[`min${scope}SetpointLimit`])
-        expect(endpoint[`min${scope}SetpointLimit`]).toBeLessThanOrEqual(endpoint[`max${scope}SetpointLimit`])
-        expect(endpoint[`max${scope}SetpointLimit`]).toBeLessThanOrEqual(endpoint[`absMax${scope}SetpointLimit`])
-        const setpoint = endpoint[`occupied${scope}ingSetpoint`]
-        expect(setpoint).toBeGreaterThanOrEqual(endpoint[`min${scope}SetpointLimit`])
-        expect(setpoint).toBeLessThanOrEqual(endpoint[`max${scope}SetpointLimit`])
-      }
-      // The unit reports 16-30 for both modes: that is where the endpoint must end up.
-      expect(endpoint).toMatchObject({
-        minHeatSetpointLimit: 1600,
-        maxHeatSetpointLimit: 3000,
-        minCoolSetpointLimit: 1600,
-        maxCoolSetpointLimit: 3000,
-      })
-      expect(limitWrites[0]).toHaveProperty('occupiedHeatingSetpoint')
-    })
-
-    it('moves an already-registered thermostat to new limits when the device reports a different range', async () => {
-      // updatePlatformAccessories() merges metadata only; the live endpoint keeps the limits it
-      // was registered with, so a rediscovery that finds a new NV_Limits range must move them.
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-      let status = restStatus
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => status,
-      } as never)
-      await p.discoverDevices()
-
-      status = structuredClone(restStatus)
-      Object.assign(status.lastKnownState.NV_Limits.UserSetpoint_oC, { setHeat_Max: 28, setCool_Min: 18 })
-      api.matter.updateAccessoryState.mockClear()
-      await p.discoverDevices()
-
-      expect(api.matter.updatePlatformAccessories).toHaveBeenCalled()
-      const userLimitWrite = api.matter.updateAccessoryState.mock.calls
-        .find((call: unknown[]) => call[0] === 'matter-uuid-matter:neo000000' && 'maxHeatSetpointLimit' in (call[2] as object))
-      expect(userLimitWrite?.[2]).toMatchObject({ maxHeatSetpointLimit: 2800, minCoolSetpointLimit: 1800 })
-    })
-
-    it('leaves a restored thermostat\'s limits alone when the cache already matches', async () => {
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-      const { thermostatLimits } = await import('../src/matter/thermostat.js')
-      const current = thermostatLimits({ min: 16, max: 30 }, { min: 16, max: 30 }).attributes
-      p.configureMatterAccessory({
-        UUID: 'matter-uuid-matter:neo000000',
-        displayName: 'Old',
-        context: {},
-        clusters: {
-          thermostat: { ...current },
-        },
-      } as never)
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
-      await p.discoverDevices()
-      const limitWrites = api.matter.updateAccessoryState.mock.calls
-        .filter((call: unknown[]) => call[0] === 'matter-uuid-matter:neo000000' && Object.keys(call[2] as object).some(k => k.endsWith('SetpointLimit')))
-      expect(limitWrites).toHaveLength(0)
-    })
-
-    it('keeps stale Matter tracking after unregister failure so discovery can retry', async () => {
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo' } as never, api)
-      const stale = { UUID: 'stale', displayName: 'Old Zone' } as never
-      const binding = {
-        uuid: 'stale',
-        accessory: stale,
-        update: vi.fn(),
-      }
-      p.configureMatterAccessory(stale)
-      p.matterBindings.set('stale', binding)
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
-      api.matter.unregisterPlatformAccessories.mockRejectedValueOnce(new Error('offline'))
-      await p.discoverDevices()
-      expect(p.matterAccessories.get('stale')).toBe(stale)
-      expect(p.matterBindings.get('stale')).toBe(binding)
-      await p.discoverDevices()
-      expect(api.matter.unregisterPlatformAccessories).toHaveBeenCalledTimes(2)
-      expect(p.matterAccessories.has('stale')).toBe(false)
-      expect(p.matterBindings.has('stale')).toBe(false)
-    })
-
-    it('discards bindings for rejected new registrations', async () => {
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo' } as never, api)
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
-      api.matter.registerPlatformAccessories.mockRejectedValue(new Error('offline'))
-      await p.discoverDevices()
-      expect(p.matterAccessories.size).toBe(0)
-      expect(p.matterBindings.size).toBe(0)
-    })
-
     it('detects disabled Matter when not available on bridge', () => {
       const api = makeApi({ matterEnabled: false })
       log.info.mockClear()
@@ -1434,12 +1214,39 @@ describe('actronAirNeoPlatform', () => {
       expect(log.info).toHaveBeenCalledWith('Matter support: disabled')
     })
 
-    it('detects enabled Matter and registers discovered accessories', async () => {
+    it('skips bridged Matter orchestration when Homebridge reports externals-only without unregistering cached accessories', async () => {
+      const api = makeApi({ matterEnabled: true, matterExternalsOnly: true })
+      log.info.mockClear()
+      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
+      expect(p.isMatterSupported).toBe(false)
+      expect(log.info).toHaveBeenCalledWith('Matter support: disabled')
+
+      const cached = { UUID: 'matter-uuid-matter:stale-device', displayName: 'Cached Zone', context: {} } as never
+      p.configureMatterAccessory(cached)
+      p.injectForTest({
+        getSystems: async () => systems,
+        getStatus: async () => restStatus,
+      } as never)
+
+      await p.discoverDevices()
+
+      expect(api.registerPlatformAccessories).toHaveBeenCalled()
+      expect(api.matter.registerPlatformAccessories).not.toHaveBeenCalled()
+      expect(api.matter.updatePlatformAccessories).not.toHaveBeenCalled()
+      expect(api.matter.unregisterPlatformAccessories).not.toHaveBeenCalled()
+    })
+
+    it('delegates discovery, cache restoration, and stale removal through MatterBridge when enabled', async () => {
       const api = makeApi({ matterEnabled: true })
       log.info.mockClear()
       const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
       expect(p.isMatterSupported).toBe(true)
       expect(log.info).toHaveBeenCalledWith('Matter support: enabled')
+
+      const cachedMaster = { UUID: 'matter-uuid-matter:neo000000', displayName: 'Old Name', context: {} } as never
+      const stale = { UUID: 'matter-uuid-matter:stale-device', displayName: 'Removed Zone', context: {} } as never
+      p.configureMatterAccessory(cachedMaster)
+      p.configureMatterAccessory(stale)
 
       p.injectForTest({
         getSystems: async () => systems,
@@ -1451,77 +1258,16 @@ describe('actronAirNeoPlatform', () => {
       expect(api.matter.registerPlatformAccessories).toHaveBeenCalledWith(
         'homebridge-actronair-neo',
         'ActronAirNeo',
-        expect.any(Array),
-      )
-      expect(p.matterAccessories.size).toBeGreaterThan(0)
-    })
-
-    it('re-registers cached Matter accessories on the first sync so Homebridge attaches their handlers', async () => {
-      // Homebridge restores cached Matter endpoints with stub handlers; only
-      // registerPlatformAccessories() attaches the plugin's. update would leave every restored
-      // accessory deaf to commands until it was removed and re-added.
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-
-      const cachedMaster = {
-        UUID: 'matter-uuid-matter:neo000000',
-        displayName: 'Old Name',
-        context: {},
-      } as never
-      p.configureMatterAccessory(cachedMaster)
-      expect(p.matterAccessories.get('matter-uuid-matter:neo000000')).toBe(cachedMaster)
-
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
-
-      await p.discoverDevices()
-
-      const registered = api.matter.registerPlatformAccessories.mock.calls.flatMap((call: unknown[]) => call[2] as { UUID: string }[])
-      expect(registered.map(a => a.UUID)).toContain('matter-uuid-matter:neo000000')
-      expect(api.matter.updatePlatformAccessories).not.toHaveBeenCalled()
-
-      // Homebridge keeps a restored endpoint's cached cluster values (api.d.ts: "To set the
-      // current state of a restored accessory, call updateAccessoryState() once this promise
-      // resolves"), so the binding must push the live state right after re-registration.
-      expect(api.matter.updateAccessoryState.mock.calls.some((call: unknown[]) => call[0] === 'matter-uuid-matter:neo000000')).toBe(true)
-
-      // A later rediscovery in the same session updates rather than re-registers.
-      api.matter.registerPlatformAccessories.mockClear()
-      await p.discoverDevices()
-      expect(api.matter.registerPlatformAccessories).not.toHaveBeenCalled()
-      expect(api.matter.updatePlatformAccessories).toHaveBeenCalledWith(
         expect.arrayContaining([
           expect.objectContaining({ UUID: 'matter-uuid-matter:neo000000' }),
         ]),
       )
-    })
-
-    it('unregisters stale Matter accessories no longer present', async () => {
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-
-      const stale = {
-        UUID: 'matter-uuid-matter:stale-device',
-        displayName: 'Removed Zone',
-        context: {},
-      } as never
-      p.configureMatterAccessory(stale)
-
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
-
-      await p.discoverDevices()
-
+      expect(api.matter.updateAccessoryState.mock.calls.some((call: unknown[]) => call[0] === 'matter-uuid-matter:neo000000')).toBe(true)
       expect(api.matter.unregisterPlatformAccessories).toHaveBeenCalledWith(
         'homebridge-actronair-neo',
         'ActronAirNeo',
         [stale],
       )
-      expect(p.matterAccessories.has('matter-uuid-matter:stale-device')).toBe(false)
     })
 
     it('isolates Matter failures so HAP accessories still register', async () => {
@@ -1536,64 +1282,8 @@ describe('actronAirNeoPlatform', () => {
 
       await p.discoverDevices()
 
-      // HAP accessories were registered despite Matter error
       expect(api.registerPlatformAccessories).toHaveBeenCalled()
       expect(log.error).toHaveBeenCalledWith('Failed to register Matter accessories: Matter daemon crashed')
-    })
-
-    it('catches async errors thrown in matterBindings update during state changes', async () => {
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-      p.state.replace(restStatus.lastKnownState as never)
-
-      const rejectedBinding = {
-        uuid: 'test-uuid',
-        accessory: { displayName: 'Async Failing Accessory' },
-        update: vi.fn().mockRejectedValue(new Error('Async update explosion')),
-      }
-      p.matterBindings.set('test-uuid', rejectedBinding as never)
-
-      log.error.mockClear()
-      p.state.applyDelta({ 'UserAirconSettings.isOn': true })
-      await new Promise(r => setTimeout(r, 0))
-
-      expect(log.error).toHaveBeenCalledWith('Failed to update Matter accessory "Async Failing Accessory": Async update explosion')
-    })
-
-    it('does not unregister cached Matter accessories when build throws for a discovered device', async () => {
-      const api = makeApi({ matterEnabled: true })
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-
-      const cachedMaster = {
-        UUID: 'matter-uuid-matter:neo000000',
-        displayName: 'ActronAir Neo',
-        context: {},
-      } as never
-      p.configureMatterAccessory(cachedMaster)
-
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
-
-      const mapping = await import('../src/matter/mapping.js')
-      const spy = vi.spyOn(mapping, 'buildMatterAccessory').mockImplementation(() => {
-        throw new Error('Transient build error')
-      })
-
-      try {
-        await p.discoverDevices()
-      }
-      finally {
-        expect(spy).toHaveBeenCalled()
-        spy.mockRestore()
-      }
-
-      expect(api.matter.registerPlatformAccessories).not.toHaveBeenCalled()
-      expect(api.matter.updatePlatformAccessories).not.toHaveBeenCalled()
-      // Cached accessory must NOT be unregistered because its identity was reserved in wanted
-      expect(api.matter.unregisterPlatformAccessories).not.toHaveBeenCalled()
-      expect(p.matterAccessories.has('matter-uuid-matter:neo000000')).toBe(true)
     })
   })
 })
