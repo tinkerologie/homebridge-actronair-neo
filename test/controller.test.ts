@@ -767,6 +767,49 @@ describe('neoHvacController — Zones (enablement, operating state, sensors, and
       .toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Heat_oC': 20 })
   })
 
+  it('treats 0 in asymmetric NV_Limits variances ([0, 2] and [2, 0]) as unconstrained on that side', async () => {
+    const raw = JSON.parse(readFileSync('test/fixtures/rest-status.json', 'utf8'))
+    Object.assign(raw.lastKnownState.NV_Limits.UserSetpoint_oC, {
+      VarianceBelowMasterCool: 0,
+      VarianceAboveMasterCool: 2,
+      VarianceBelowMasterHeat: 2,
+      VarianceAboveMasterHeat: 0,
+    })
+    raw.lastKnownState.UserAirconSettings.TemperatureSetpoint_Cool_oC = 22
+    raw.lastKnownState.UserAirconSettings.TemperatureSetpoint_Heat_oC = 22
+    const parsed = StatusResponseSchema.parse(raw).lastKnownState
+    const { controller, sendCommand } = createHarness({ tree: parsed })
+
+    // Cool [below=0, above=2]: below Master (17 < 22) is unconstrained -> no Master nudge
+    await controller.setZoneCoolSetpoint(0, 17)
+    expect(sendCommand).toHaveBeenCalledTimes(1)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 17 })
+
+    // Cool [below=0, above=2]: above Master + 2 (28 > 24) nudges Master to 28 - 2 = 26
+    sendCommand.mockClear()
+    await controller.setZoneCoolSetpoint(0, 28)
+    expect(sendCommand).toHaveBeenCalledTimes(2)
+    expect((sendCommand.mock.calls[0][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Cool_oC': 26 })
+    expect((sendCommand.mock.calls[1][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 28 })
+
+    // Heat [below=2, above=0]: above Master (28 > 22) is unconstrained -> no Master nudge
+    sendCommand.mockClear()
+    await controller.setZoneHeatSetpoint(0, 28)
+    expect(sendCommand).toHaveBeenCalledTimes(1)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Heat_oC': 28 })
+
+    // Heat [below=2, above=0]: below Master - 2 (17 < 20) nudges Master to 17 + 2 = 19
+    sendCommand.mockClear()
+    await controller.setZoneHeatSetpoint(0, 17)
+    expect(sendCommand).toHaveBeenCalledTimes(2)
+    expect((sendCommand.mock.calls[0][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Heat_oC': 19 })
+    expect((sendCommand.mock.calls[1][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Heat_oC': 17 })
+  })
+
   it('skips Master nudging when all variances are zero/absent or when Master setpoint is absent', async () => {
     const tree = createTree({
       UserAirconSettings: {

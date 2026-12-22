@@ -212,10 +212,20 @@ export function buildZoneMatterAccessory(
     update: (changed: Set<string>, restoredFrom?: CachedThermostatAttributes) => {
       const all = changed.has('*')
       const prefix = `${NEO_PATHS.zones}[${zi}].`
-      const enabledChanged = all || [...changed].some(p => p.startsWith(NEO_PATHS.user.enabledZones))
+      const enabledChanged = all
+        || changed.has(NEO_PATHS.user.enabledZones)
+        || changed.has(`${NEO_PATHS.user.enabledZones}[${zi}]`)
       const masterChanged = changed.has(NEO_PATHS.user.isOn) || changed.has(NEO_PATHS.user.mode)
-      const sensorChanged = [...changed].some(p => p.startsWith(NEO_PATHS.system.peripherals) || p.startsWith(NEO_PATHS.system.sensors))
-      const zoneChanged = [...changed].some(p => p.startsWith(prefix))
+      let sensorChanged = false
+      let zoneChanged = false
+      if (!all) {
+        for (const p of changed) {
+          if (p.startsWith(NEO_PATHS.system.peripherals) || p.startsWith(NEO_PATHS.system.sensors))
+            sensorChanged = true
+          else if (p.startsWith(prefix))
+            zoneChanged = true
+        }
+      }
 
       if (!all && !enabledChanged && !masterChanged && !sensorChanged && !zoneChanged)
         return

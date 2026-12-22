@@ -483,8 +483,12 @@ export class NeoHvacController {
         ? this.state.read(NEO_PATHS.user.heatSetpoint)
         : this.state.read(NEO_PATHS.user.coolSetpoint)
       if (master !== undefined) {
-        const min = master - below
-        const max = master + above
+        const min = below > 0
+          ? master - below
+          : Number.NEGATIVE_INFINITY
+        const max = above > 0
+          ? master + above
+          : Number.POSITIVE_INFINITY
         if (target < min || target > max) {
           const nudgedMaster = target < min
             ? target + below

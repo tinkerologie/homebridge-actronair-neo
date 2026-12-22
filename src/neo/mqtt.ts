@@ -50,7 +50,7 @@ const detachers = new WeakMap<MqttClient, () => void>()
 /**
  * MQTT push transport. Overlays the REST poll loop, it never replaces it: every failure
  * here — discovery, TLS, auth, a malformed payload — is caught, logged and backed off,
- * never thrown. `platform.ts` decides how fast to keep polling based on `healthy`, driven by
+ * never thrown. `NeoSession` (`src/neo/session.ts`) decides how fast to keep polling based on `healthy`, driven by
  * `onHealthChange`.
  *
  * Client id / session: a fresh random id and `clean: true` on every connect. Session
@@ -384,7 +384,7 @@ export class NeoMqtt {
    * previously had some is treated as suspect (a transient/partial payload) rather than
    * applied, so a bad message can't wipe every zone accessory's state.
    *
-   * Deliberately NOT applied to the plain REST poll in platform.ts, which calls
+   * Deliberately NOT applied to the plain REST poll in `NeoSession` (`src/neo/session.ts`), which calls
    * `state.replace()` directly — that's what keeps this safeguard itself from being able to
    * wedge state forever on a device that has genuinely lost every zone (deleted them, a
    * factory reset, etc): the poll path always wins eventually, at most one poll interval

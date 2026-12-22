@@ -75,12 +75,21 @@ export class MatterBridge {
     if (!matter)
       return
 
+    interface PendingRegister {
+      accessory: MatterAccessory
+      binding: MatterBinding
+      restored: boolean
+      previousThermostat?: CachedThermostatAttributes
+    }
+    interface PendingUpdate {
+      accessory: MatterAccessory
+      binding: MatterBinding
+      previousThermostat?: CachedThermostatAttributes
+    }
+
     const wanted = new Set<string>()
-    const toRegister: MatterAccessory[] = []
-    const toUpdate: MatterAccessory[] = []
-    const restored: string[] = []
-    /** Limit attributes each endpoint currently holds, captured before they are overwritten. */
-    const previousThermostat = new Map<string, CachedThermostatAttributes | undefined>()
+    const toRegister: PendingRegister[] = []
+    const toUpdate: PendingUpdate[] = []
 
     for (const device of discovered) {
       const uuid = matter.uuid.generate(`matter:${device.id}`)
@@ -97,46 +106,52 @@ export class MatterBridge {
       }
 
       const { accessory, binding } = built
-      this.bindings.set(accessory.UUID, binding)
+      const previousThermostat = existing
+        ? extractCachedThermostatAttributes(existing, matter)
+        : undefined
 
-      if (existing)
-        previousThermostat.set(accessory.UUID, extractCachedThermostatAttributes(existing, matter))
       if (existing && this.registered.has(accessory.UUID)) {
-        existing.displayName = accessory.displayName
-        existing.deviceType = accessory.deviceType
-        existing.clusters = accessory.clusters
-        existing.handlers = accessory.handlers
-        existing.parts = accessory.parts
-        toUpdate.push(existing)
+        toUpdate.push({ accessory, binding, previousThermostat })
       }
       else {
-        if (existing) {
+        const restored = Boolean(existing)
+        if (restored)
           this.host.log.info(`Restoring Matter accessory from cache: ${accessory.displayName}`)
-          restored.push(accessory.UUID)
-        }
-        toRegister.push(accessory)
+        toRegister.push({
+          accessory,
+          binding,
+          restored,
+          previousThermostat,
+        })
       }
     }
 
     if (toRegister.length > 0) {
       this.host.log.info(`Registering ${toRegister.length} Matter accessories`)
       try {
-        await matter.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, toRegister)
+        await matter.registerPlatformAccessories(
+          PLUGIN_NAME,
+          PLATFORM_NAME,
+          toRegister.map(item => item.accessory),
+        )
         if (this.disposed)
           return
-        for (const acc of toRegister) {
-          this.accessories.set(acc.UUID, acc)
-          this.registered.add(acc.UUID)
+        // Commit bindings only after registration resolves so mid-registration state pushes
+        // never call updateAccessoryState() on an unregistered endpoint.
+        for (const item of toRegister) {
+          this.accessories.set(item.accessory.UUID, item.accessory)
+          this.registered.add(item.accessory.UUID)
+          this.bindings.set(item.accessory.UUID, item.binding)
         }
         // A restored endpoint keeps its cached (pre-restart) cluster values; `clusters` only
         // seeds a brand-new accessory. Push the live state now, because NeoState already holds
         // it, so later polls see no diff and would otherwise never correct the stale values.
-        for (const uuid of restored)
-          this.refreshRestored(uuid, previousThermostat.get(uuid))
+        for (const item of toRegister) {
+          if (item.restored)
+            this.refreshRestored(item.accessory.UUID, item.previousThermostat)
+        }
       }
       catch (error) {
-        for (const acc of toRegister)
-          this.bindings.delete(acc.UUID)
         this.host.log.error(`Failed to register Matter accessories: ${(error as Error).message}`)
       }
     }
@@ -146,13 +161,18 @@ export class MatterBridge {
 
     if (toUpdate.length > 0) {
       try {
-        await matter.updatePlatformAccessories(toUpdate)
-        // update() merges metadata only; the endpoint keeps the limits it was registered with.
-        for (const acc of toUpdate) {
-          if (this.disposed)
-            return
-          this.refreshRestored(acc.UUID, previousThermostat.get(acc.UUID))
+        await matter.updatePlatformAccessories(toUpdate.map(item => item.accessory))
+        if (this.disposed)
+          return
+        // Commit updated metadata/clusters and bindings only after Homebridge accepts the
+        // update so a failed update leaves prior bindings and cached limits untouched.
+        for (const item of toUpdate) {
+          this.accessories.set(item.accessory.UUID, item.accessory)
+          this.bindings.set(item.accessory.UUID, item.binding)
         }
+        // update() merges metadata only; the endpoint keeps the limits it was registered with.
+        for (const item of toUpdate)
+          this.refreshRestored(item.accessory.UUID, item.previousThermostat)
       }
       catch (error) {
         this.host.log.error(`Failed to update Matter accessories: ${(error as Error).message}`)

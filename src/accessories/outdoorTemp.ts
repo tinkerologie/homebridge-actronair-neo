@@ -1,12 +1,7 @@
 import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge'
 import type { HapAccessoryContext, HapBinding } from './types.js'
 import { getUsableOutdoorTemp } from '../neo/capabilities.js'
-
-/** Paths this accessory's characteristic depends on. */
-const WATCHED = {
-  outdoorTemp: 'MasterInfo.LiveOutdoorTemp_oC',
-  sensErr: 'LiveAircon.OutdoorUnit.AmbientSensErr',
-} as const
+import { NEO_PATHS } from '../neo/schemas.js'
 
 export type OutdoorTempAccessoryContext = Pick<
   HapAccessoryContext,
@@ -60,9 +55,13 @@ export class OutdoorTempAccessory implements HapBinding {
     this.service.getCharacteristic(this.platform.Characteristic.StatusFault)
       .onGet(this.getStatusFault.bind(this))
 
-    // Single poll loop lives on the platform; no timer here.
+    // Single poll loop lives on the session; no timer here.
     this.unsubscribeState = this.platform.state.onChange((changed) => {
-      if (changed.has('*') || changed.has(WATCHED.outdoorTemp) || changed.has(WATCHED.sensErr)) {
+      if (
+        changed.has('*')
+        || changed.has(NEO_PATHS.master.liveOutdoorTemp)
+        || changed.has(NEO_PATHS.live.outdoorAmbientSensErr)
+      ) {
         // Status first, deliberately: getCurrentTemperature() throws when there has never been a
         // usable reading, and NeoState swallows a throwing listener — pushing the temperature
         // first would drop the very characteristics that explain why it failed.
@@ -75,7 +74,7 @@ export class OutdoorTempAccessory implements HapBinding {
 
   getStatusFault(): CharacteristicValue {
     const { NO_FAULT, GENERAL_FAULT } = this.platform.Characteristic.StatusFault
-    return this.platform.state.get<boolean>(WATCHED.sensErr) === true
+    return this.platform.state.read(NEO_PATHS.live.outdoorAmbientSensErr) === true
       ? GENERAL_FAULT
       : NO_FAULT
   }

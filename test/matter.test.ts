@@ -495,6 +495,25 @@ describe('matter layer', () => {
         expect(part.displayName.length).toBeLessThanOrEqual(32)
       }
     })
+
+    it('does not push redundant updates to zone 0 when a different zone toggles in EnabledZones', () => {
+      for (const zonesAsHeaterCoolers of [true, false]) {
+        const { platform, matterApi } = makePlatform({ zonesAsHeaterCoolers })
+        const { binding } = buildZoneMatterAccessory(platform, {
+          id: 'zone-0',
+          displayName: 'Zone A',
+          kind: 'zone',
+          zoneIndex: 0,
+        })
+
+        matterApi.updateAccessoryState.mockClear()
+        binding.update(new Set(['UserAirconSettings.EnabledZones[1]']))
+        expect(matterApi.updateAccessoryState).not.toHaveBeenCalled()
+
+        binding.update(new Set(['UserAirconSettings.EnabledZones[0]']))
+        expect(matterApi.updateAccessoryState).toHaveBeenCalledTimes(1)
+      }
+    })
   })
 
   describe('switches (away, quiet, continuousFan, turbo)', () => {
@@ -1360,6 +1379,78 @@ describe('matter bridge', () => {
     await bridge.sync([allDiscovered[0]])
     expect(log.error).toHaveBeenCalledWith('Failed to update Matter accessories: update failed')
     expect(spies.unregisterPlatformAccessories).toHaveBeenCalledTimes(1)
+    bridge.dispose()
+  })
+
+  it('does not push state updates to an unregistered endpoint while registerPlatformAccessories is pending', async () => {
+    const { host, spies, state } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+
+    let releaseRegister!: () => void
+    spies.registerPlatformAccessories.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      releaseRegister = resolve
+    }))
+
+    const pending = bridge.sync([allDiscovered[0]])
+    await vi.waitFor(() => expect(spies.registerPlatformAccessories).toHaveBeenCalledTimes(1))
+
+    // An MQTT push arriving mid-registration must not touch an endpoint that isn't registered yet.
+    spies.updateAccessoryState.mockClear()
+    state.applyDelta({ 'UserAirconSettings.isOn': true })
+    expect(spies.updateAccessoryState).not.toHaveBeenCalled()
+
+    releaseRegister()
+    await pending
+
+    // Once registration resolves, live state pushes are active.
+    state.applyDelta({ 'UserAirconSettings.isOn': false })
+    expect(spies.updateAccessoryState).toHaveBeenCalledWith(
+      'matter-uuid-matter:NEO123456',
+      'thermostat',
+      { systemMode: 0 },
+    )
+    bridge.dispose()
+  })
+
+  it('keeps prior bindings and cached limits unmutated when updatePlatformAccessories rejects so a later sync pushes changedLimits', async () => {
+    const { host, spies, state, log } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+    const masterUuid = 'matter-uuid-matter:NEO123456'
+
+    // First sync registers Master with fixture NV_Limits (16..30).
+    await bridge.sync([allDiscovered[0]])
+
+    // Narrow NV_Limits and fail updatePlatformAccessories on the second sync.
+    state.applyDelta({
+      'NV_Limits.UserSetpoint_oC.setHeat_Max': 28,
+      'NV_Limits.UserSetpoint_oC.setCool_Min': 18,
+    })
+    spies.updateAccessoryState.mockClear()
+    spies.updatePlatformAccessories.mockRejectedValueOnce(new Error('update failed'))
+
+    await bridge.sync([allDiscovered[0]])
+    expect(log.error).toHaveBeenCalledWith('Failed to update Matter accessories: update failed')
+    expect(spies.updateAccessoryState).not.toHaveBeenCalled()
+
+    // Prior binding (still registered with 16..30 limits) remains active — 29C is not clamped to 28C.
+    state.applyDelta({ 'UserAirconSettings.TemperatureSetpoint_Heat_oC': 29 })
+    expect(spies.updateAccessoryState).toHaveBeenCalledWith(
+      masterUuid,
+      'thermostat',
+      { occupiedHeatingSetpoint: 2900 },
+    )
+
+    // Subsequent sync succeeds and still detects changedLimits() against the unmutated cached clusters.
+    spies.updateAccessoryState.mockClear()
+    await bridge.sync([allDiscovered[0]])
+    const updatedLimitWrite = spies.updateAccessoryState.mock.calls
+      .find(call => call[0] === masterUuid && 'maxHeatSetpointLimit' in (call[2] as object))
+    expect(updatedLimitWrite?.[2]).toMatchObject({
+      maxHeatSetpointLimit: 2800,
+      minCoolSetpointLimit: 1800,
+      occupiedHeatingSetpoint: 2800,
+      occupiedCoolingSetpoint: expect.any(Number),
+    })
     bridge.dispose()
   })
 
