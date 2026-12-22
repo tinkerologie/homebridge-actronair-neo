@@ -1,18 +1,22 @@
 import type { CharacteristicValue, PlatformAccessory } from 'homebridge'
 import type { ModeSwitchMode } from '../neo/controller.js'
-import type { ActronAirNeoPlatform } from '../platform.js'
-import type { DisposableAccessory } from './disposable.js'
+import type { HapAccessoryContext, HapBinding } from './types.js'
 import { MODE_SWITCH_PATHS } from '../neo/controller.js'
-import { runHapControl } from './controlError.js'
+import { runHapControl } from './types.js'
 
 export type { ModeSwitchMode }
+
+export type ModeSwitchAccessoryContext = Pick<
+  HapAccessoryContext,
+  'api' | 'log' | 'Service' | 'Characteristic' | 'controller' | 'serial' | 'capabilities'
+>
 
 /**
  * HomeKit Switch adapter for Away, Quiet, Continuous Mode, and Turbo mode switches.
  * Domain semantics (including speed-preserving Continuous Mode toggles) live in
  * `NeoHvacController`.
  */
-export class ModeSwitchAccessory implements DisposableAccessory {
+export class ModeSwitchAccessory implements HapBinding {
   private readonly unsubscribeState: () => void
 
   dispose(): void {
@@ -20,7 +24,7 @@ export class ModeSwitchAccessory implements DisposableAccessory {
   }
 
   constructor(
-    private readonly platform: ActronAirNeoPlatform,
+    private readonly platform: ModeSwitchAccessoryContext,
     private readonly accessory: PlatformAccessory,
     private readonly mode: ModeSwitchMode,
   ) {

@@ -233,6 +233,24 @@ describe('zoneAccessory', () => {
     expect(activeChar.value).toBe(CharacteristicTypes.Active.INACTIVE)
   })
 
+  it('seeds a legal TargetHeaterCoolerState value at construction on a cool-only unit', () => {
+    const { platform } = makePlatform({
+      zonesAsHeaterCoolers: true,
+      modes: {
+        cool: true,
+        heat: false,
+        auto: false,
+        fan: false,
+      },
+    })
+    void new ZoneAccessory(platform, accessory as never, 0)
+    const targetChar = accessory.getService(ServiceTypes.HeaterCooler)!
+      .getCharacteristic(CharacteristicTypes.TargetHeaterCoolerState)
+
+    expect(targetChar.props.validValues).toEqual([CharacteristicTypes.TargetHeaterCoolerState.COOL])
+    expect(targetChar.value).toBe(CharacteristicTypes.TargetHeaterCoolerState.COOL)
+  })
+
   it('holds the last real target state when the master goes fan-only, instead of claiming AUTO', () => {
     const { platform, state } = makePlatform({ zonesAsHeaterCoolers: true })
     state.applyDelta({ 'UserAirconSettings.Mode': 'COOL' })

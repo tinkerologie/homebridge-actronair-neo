@@ -1,3 +1,5 @@
+import { vi } from 'vitest'
+
 /**
  * Shared fake HomeKit (HAP) test adapter for unit tests.
  *
@@ -195,12 +197,102 @@ export class FakeAccessory {
   }
 }
 
+export class FakePlatformAccessory {
+  services: FakeService[] = []
+  removedServices: unknown[] = []
+  context: Record<string, unknown> = {}
+
+  constructor(
+    public displayName: string,
+    public UUID: string,
+    options: FakeAccessoryOptions = {},
+  ) {
+    this.services.push(new FakeService(FakeServiceTokens.AccessoryInformation))
+    for (const token of options.cachedServices ?? []) {
+      const cached = new FakeService(token)
+      options.seedCached?.(cached, token)
+      this.services.push(cached)
+    }
+  }
+
+  getService(type: unknown): FakeService | undefined {
+    return this.services.find(s => s.type === type)
+  }
+
+  addService(type: unknown): FakeService {
+    const service = new FakeService(type)
+    this.services.push(service)
+    return service
+  }
+
+  removeService(service: FakeService): void {
+    const index = this.services.indexOf(service)
+    if (index !== -1) {
+      this.services.splice(index, 1)
+      this.removedServices.push(service.type)
+    }
+  }
+}
+
 export function createFakeHapApi() {
   return {
     hap: {
       HAPStatus: FakeHAPStatus,
       HapStatusError: FakeHapStatusError,
       Perms: FakePerms,
+    },
+  }
+}
+
+export interface FakeHapHostApiOptions {
+  /** Whether Homebridge reports HAP enabled (`isHapEnabled`). Omit to simulate Homebridge 2.0–2.4. */
+  hapEnabled?: boolean
+  /** Whether Homebridge reports HAP externals-only (`isHapExternalsOnly`). Omit to simulate Homebridge 2.0–2.4. */
+  hapExternalsOnly?: boolean
+  /** Optional UUID generator override (e.g. to simulate identity collisions). */
+  uuidGenerate?: (id: string) => string
+}
+
+export function createFakeHapHostApi(options: FakeHapHostApiOptions = {}) {
+  const registerPlatformAccessories = vi.fn()
+  const unregisterPlatformAccessories = vi.fn()
+  const updatePlatformAccessories = vi.fn()
+  const generateUuid = vi.fn(options.uuidGenerate ?? ((s: string) => `uuid-${s}`))
+
+  const api = {
+    hap: {
+      Service: FakeServiceTokens,
+      Characteristic: FakeCharacteristicTokens,
+      HAPStatus: FakeHAPStatus,
+      HapStatusError: FakeHapStatusError,
+      Perms: FakePerms,
+      uuid: {
+        generate: generateUuid,
+      },
+    },
+    platformAccessory: FakePlatformAccessory,
+    registerPlatformAccessories,
+    unregisterPlatformAccessories,
+    updatePlatformAccessories,
+    ...(options.hapEnabled !== undefined
+      ? {
+          isHapEnabled: vi.fn().mockReturnValue(options.hapEnabled),
+        }
+      : {}),
+    ...(options.hapExternalsOnly !== undefined
+      ? {
+          isHapExternalsOnly: vi.fn().mockReturnValue(options.hapExternalsOnly),
+        }
+      : {}),
+  }
+
+  return {
+    api,
+    spies: {
+      registerPlatformAccessories,
+      unregisterPlatformAccessories,
+      updatePlatformAccessories,
+      generateUuid,
     },
   }
 }

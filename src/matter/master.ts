@@ -1,5 +1,5 @@
 import type { MatterAccessory } from 'homebridge'
-import type { Discovered } from '../platform.js'
+import type { Discovered } from '../discovered.js'
 import type { CachedThermostatAttributes, ThermostatStatePatch } from './thermostat.js'
 import type { MatterBinding, MatterBridgeHost } from './types.js'
 import { NEO_PATHS } from '../neo/schemas.js'

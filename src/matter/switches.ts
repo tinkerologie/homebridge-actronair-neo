@@ -1,6 +1,6 @@
 import type { MatterAccessory } from 'homebridge'
+import type { Discovered } from '../discovered.js'
 import type { ModeSwitchMode } from '../neo/controller.js'
-import type { Discovered } from '../platform.js'
 import type { MatterBinding, MatterBridgeHost } from './types.js'
 import { MODE_SWITCH_PATHS } from '../neo/controller.js'
 import { matterClusterNames, matterString, pushClusterState, runMatterControl } from './types.js'

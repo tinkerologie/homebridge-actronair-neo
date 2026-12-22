@@ -1,19 +1,25 @@
 import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge'
 import type { MasterClimateTarget } from '../neo/controller.js'
-import type { ActronAirNeoPlatform } from '../platform.js'
-import type { DisposableAccessory } from './disposable.js'
+import type { HapSetpointBounds } from './heaterCooler.js'
+import type { HapAccessoryContext, HapBinding } from './types.js'
 import { NEO_PATHS } from '../neo/schemas.js'
 import { ClimateMode } from '../neo/types.js'
-import { runHapControl } from './controlError.js'
+import {
+  clampHapSetpoint,
+  configureHapThresholdCharacteristic,
+  resolveAllowedHapClimateModes,
+  resolveHapHeatBounds,
+  toHapClimateTarget,
+  toHapCurrentHeaterCoolerState,
+} from './heaterCooler.js'
+import { runHapControl } from './types.js'
 
-/** A setpoint as HAP may serve it: inside the declared range, the minimum when unknown. */
-function clampToRange(value: number | undefined, range: { min: number, max: number }): number {
-  if (value === undefined || !Number.isFinite(value))
-    return range.min
-  return Math.min(range.max, Math.max(range.min, value))
-}
+export type ZoneAccessoryContext = Pick<
+  HapAccessoryContext,
+  'api' | 'log' | 'Service' | 'Characteristic' | 'controller' | 'cfg' | 'serial' | 'capabilities'
+>
 
-export class ZoneAccessory implements DisposableAccessory {
+export class ZoneAccessory implements HapBinding {
   private readonly unsubscribeState: () => void
 
   private readonly zoneService: Service
@@ -40,15 +46,15 @@ export class ZoneAccessory implements DisposableAccessory {
   ]
 
   /** Threshold ranges as declared to HAP; the getters clamp into these. */
-  private heatRange = { min: 10, max: 30 }
-  private coolRange = { min: 20, max: 32 }
+  private heatRange: HapSetpointBounds = { min: 10, max: 30 }
+  private coolRange: HapSetpointBounds = { min: 20, max: 32 }
 
   dispose(): void {
     this.unsubscribeState()
   }
 
   constructor(
-    private readonly platform: ActronAirNeoPlatform,
+    private readonly platform: ZoneAccessoryContext,
     private readonly accessory: PlatformAccessory,
     private readonly zoneIndex: number,
   ) {
@@ -141,59 +147,39 @@ export class ZoneAccessory implements DisposableAccessory {
       // A read-only mirror: zones follow the master's mode and cannot set it. Left writable, the
       // Home app would offer a mode picker whose choice silently did nothing and then reverted.
       // validValues follow the unit's reported modes, as MasterAccessory's do.
-      const modes = this.platform.capabilities?.modes
-      const reportedModes: MasterClimateTarget[] = []
-      if (modes?.auto)
-        reportedModes.push(ClimateMode.AUTO)
-      if (modes?.heat)
-        reportedModes.push(ClimateMode.HEAT)
-      if (modes?.cool)
-        reportedModes.push(ClimateMode.COOL)
-      this.allowedClimateModes = reportedModes.length
-        ? reportedModes
-        : [ClimateMode.AUTO, ClimateMode.HEAT, ClimateMode.COOL]
+      this.allowedClimateModes = resolveAllowedHapClimateModes(this.platform.capabilities?.modes)
 
       const { Perms } = this.platform.api.hap
+      // Seed a legal value inside validValues (also records the current mode so a later switch
+      // into FAN holds the real mode rather than falling back to AUTO).
       this.zoneService.getCharacteristic(this.platform.Characteristic.TargetHeaterCoolerState)
         .setProps({
-          validValues: this.allowedClimateModes.map(mode => this.toHapClimateTarget(mode)),
+          validValues: this.allowedClimateModes.map(mode => toHapClimateTarget(this.platform.Characteristic, mode)),
           perms: [Perms.PAIRED_READ, Perms.NOTIFY],
         })
+        .updateValue(this.getTargetHeaterCoolerState())
         .onGet(this.getTargetHeaterCoolerState.bind(this))
-      // Called once here for its side effect: it records the mode the system is in now, so a
-      // later switch into FAN has something real to hold instead of falling back to AUTO.
-      this.getTargetHeaterCoolerState()
 
       this.zoneService.getCharacteristic(this.platform.Characteristic.CurrentTemperature)
         .onGet(this.getCurrentTemperature.bind(this))
 
-      const heatBounds = controller.getZoneSetpointBounds(zi, 'heat')
-      this.heatRange = {
-        min: Math.max(10, heatBounds.min),
-        max: heatBounds.max,
-      }
-      this.zoneService.getCharacteristic(this.platform.Characteristic.HeatingThresholdTemperature)
-        .setProps({
-          minValue: this.heatRange.min,
-          maxValue: this.heatRange.max,
-          minStep: 0.5,
-        })
-        // Seed a legal value: HAP's stored default may sit outside the new range.
-        .updateValue(this.getHeatingThresholdTemperature())
-        .onGet(this.getHeatingThresholdTemperature.bind(this))
-        .onSet(this.setHeatingThresholdTemperature.bind(this))
+      this.heatRange = resolveHapHeatBounds(controller.getZoneSetpointBounds(zi, 'heat'))
+      configureHapThresholdCharacteristic(
+        this.zoneService,
+        this.platform.Characteristic.HeatingThresholdTemperature,
+        this.heatRange,
+        this.getHeatingThresholdTemperature.bind(this),
+        this.setHeatingThresholdTemperature.bind(this),
+      )
 
-      const coolBounds = controller.getZoneSetpointBounds(zi, 'cool')
-      this.coolRange = { min: coolBounds.min, max: coolBounds.max }
-      this.zoneService.getCharacteristic(this.platform.Characteristic.CoolingThresholdTemperature)
-        .setProps({
-          minValue: this.coolRange.min,
-          maxValue: this.coolRange.max,
-          minStep: 0.5,
-        })
-        .updateValue(this.getCoolingThresholdTemperature())
-        .onGet(this.getCoolingThresholdTemperature.bind(this))
-        .onSet(this.setCoolingThresholdTemperature.bind(this))
+      this.coolRange = controller.getZoneSetpointBounds(zi, 'cool')
+      configureHapThresholdCharacteristic(
+        this.zoneService,
+        this.platform.Characteristic.CoolingThresholdTemperature,
+        this.coolRange,
+        this.getCoolingThresholdTemperature.bind(this),
+        this.setCoolingThresholdTemperature.bind(this),
+      )
     }
     else {
       this.zoneService.getCharacteristic(this.platform.Characteristic.On)
@@ -226,18 +212,6 @@ export class ZoneAccessory implements DisposableAccessory {
 
     // Single poll loop lives on the platform now; react only to deltas that touch this zone.
     this.unsubscribeState = controller.onStateChange(changed => this.pushCharacteristics(changed))
-  }
-
-  private toHapClimateTarget(mode: MasterClimateTarget): number {
-    const { AUTO, HEAT, COOL } = this.platform.Characteristic.TargetHeaterCoolerState
-    switch (mode) {
-      case ClimateMode.AUTO:
-        return AUTO
-      case ClimateMode.HEAT:
-        return HEAT
-      case ClimateMode.COOL:
-        return COOL
-    }
   }
 
   private pushCharacteristics(changed: Set<string>): void {
@@ -376,17 +350,10 @@ export class ZoneAccessory implements DisposableAccessory {
   }
 
   getCurrentHeaterCoolerState(): CharacteristicValue {
-    const { INACTIVE, IDLE, HEATING, COOLING } = this.platform.Characteristic.CurrentHeaterCoolerState
-    switch (this.platform.controller.getZoneOperatingState(this.zoneIndex)) {
-      case 'inactive':
-        return INACTIVE
-      case 'heating':
-        return HEATING
-      case 'cooling':
-        return COOLING
-      case 'idle':
-        return IDLE
-    }
+    return toHapCurrentHeaterCoolerState(
+      this.platform.Characteristic,
+      this.platform.controller.getZoneOperatingState(this.zoneIndex),
+    )
   }
 
   /**
@@ -397,11 +364,11 @@ export class ZoneAccessory implements DisposableAccessory {
    */
   getTargetHeaterCoolerState(): CharacteristicValue {
     const { target } = this.platform.controller.resolveMasterClimateTarget(this.allowedClimateModes)
-    return this.toHapClimateTarget(target)
+    return toHapClimateTarget(this.platform.Characteristic, target)
   }
 
   getHeatingThresholdTemperature(): CharacteristicValue {
-    return clampToRange(this.platform.controller.getZoneHeatSetpoint(this.zoneIndex), this.heatRange)
+    return clampHapSetpoint(this.platform.controller.getZoneHeatSetpoint(this.zoneIndex), this.heatRange)
   }
 
   async setHeatingThresholdTemperature(value: CharacteristicValue): Promise<void> {
@@ -413,7 +380,7 @@ export class ZoneAccessory implements DisposableAccessory {
   }
 
   getCoolingThresholdTemperature(): CharacteristicValue {
-    return clampToRange(this.platform.controller.getZoneCoolSetpoint(this.zoneIndex), this.coolRange)
+    return clampHapSetpoint(this.platform.controller.getZoneCoolSetpoint(this.zoneIndex), this.coolRange)
   }
 
   async setCoolingThresholdTemperature(value: CharacteristicValue): Promise<void> {

@@ -1,5 +1,5 @@
 import type { MatterAccessory } from 'homebridge'
-import type { Discovered } from '../platform.js'
+import type { Discovered } from '../discovered.js'
 import type { MatterBinding, MatterBridgeHost } from './types.js'
 import { getUsableOutdoorTemp } from '../neo/capabilities.js'
 import { NEO_PATHS } from '../neo/schemas.js'

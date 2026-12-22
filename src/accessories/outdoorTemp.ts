@@ -1,6 +1,5 @@
 import type { CharacteristicValue, PlatformAccessory, Service } from 'homebridge'
-import type { ActronAirNeoPlatform } from '../platform.js'
-import type { DisposableAccessory } from './disposable.js'
+import type { HapAccessoryContext, HapBinding } from './types.js'
 import { getUsableOutdoorTemp } from '../neo/capabilities.js'
 
 /** Paths this accessory's characteristic depends on. */
@@ -9,7 +8,12 @@ const WATCHED = {
   sensErr: 'LiveAircon.OutdoorUnit.AmbientSensErr',
 } as const
 
-export class OutdoorTempAccessory implements DisposableAccessory {
+export type OutdoorTempAccessoryContext = Pick<
+  HapAccessoryContext,
+  'api' | 'Service' | 'Characteristic' | 'state' | 'serial' | 'capabilities'
+>
+
+export class OutdoorTempAccessory implements HapBinding {
   private readonly unsubscribeState: () => void
 
   private readonly service: Service
@@ -24,7 +28,7 @@ export class OutdoorTempAccessory implements DisposableAccessory {
   }
 
   constructor(
-    private readonly platform: ActronAirNeoPlatform,
+    private readonly platform: OutdoorTempAccessoryContext,
     private readonly accessory: PlatformAccessory,
   ) {
     this.accessory.getService(this.platform.Service.AccessoryInformation)!

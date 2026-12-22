@@ -1,5 +1,5 @@
 import type { API, MatterAccessory } from 'homebridge'
-import type { Discovered } from '../platform.js'
+import type { Discovered } from '../discovered.js'
 import type { CachedThermostatAttributes } from './thermostat.js'
 import type { MatterBinding, MatterBridgeHost } from './types.js'
 import { PLATFORM_NAME, PLUGIN_NAME } from '../settings.js'

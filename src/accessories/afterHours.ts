@@ -1,19 +1,23 @@
 import type { CharacteristicValue, PlatformAccessory } from 'homebridge'
-import type { ActronAirNeoPlatform } from '../platform.js'
-import type { DisposableAccessory } from './disposable.js'
+import type { HapAccessoryContext, HapBinding } from './types.js'
 import { AFTER_HOURS_LIMITS } from '../neo/controller.js'
 import { NEO_PATHS } from '../neo/schemas.js'
-import { runHapControl } from './controlError.js'
+import { runHapControl } from './types.js'
 
 const MIN_DURATION_SEC = AFTER_HOURS_LIMITS.minMinutes * AFTER_HOURS_LIMITS.secondsPerMinute
 const MAX_DURATION_SEC = AFTER_HOURS_LIMITS.maxMinutes * AFTER_HOURS_LIMITS.secondsPerMinute
 const STEP_DURATION_SEC = AFTER_HOURS_LIMITS.stepMinutes * AFTER_HOURS_LIMITS.secondsPerMinute
 
+export type AfterHoursAccessoryContext = Pick<
+  HapAccessoryContext,
+  'api' | 'log' | 'Service' | 'Characteristic' | 'controller' | 'serial' | 'capabilities'
+>
+
 /**
  * HomeKit Valve adapter for After-Hours mode. Valve's `SetDuration` is UINT32 seconds by HAP
  * definition, while clamping and minutes<->seconds conversion live in `NeoHvacController`.
  */
-export class AfterHoursAccessory implements DisposableAccessory {
+export class AfterHoursAccessory implements HapBinding {
   private readonly unsubscribeState: () => void
 
   dispose(): void {
@@ -21,7 +25,7 @@ export class AfterHoursAccessory implements DisposableAccessory {
   }
 
   constructor(
-    private readonly platform: ActronAirNeoPlatform,
+    private readonly platform: AfterHoursAccessoryContext,
     private readonly accessory: PlatformAccessory,
   ) {
     this.accessory.getService(this.platform.Service.AccessoryInformation)!

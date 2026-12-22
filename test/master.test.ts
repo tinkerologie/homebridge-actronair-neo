@@ -2,8 +2,8 @@ import type { NeoCapabilities } from '../src/neo/capabilities.js'
 import type { FakeService } from './helpers/fakeHap.js'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { runHapControl } from '../src/accessories/controlError.js'
 import { MasterAccessory } from '../src/accessories/master.js'
+import { runHapControl } from '../src/accessories/types.js'
 import { deriveCapabilities } from '../src/neo/capabilities.js'
 import { NeoHvacController } from '../src/neo/controller.js'
 import { StatusResponseSchema } from '../src/neo/schemas.js'
@@ -61,9 +61,9 @@ function fullCapabilities(): NeoCapabilities {
 
 function makeHarness(
   cfgOverrides: Record<string, unknown> = {},
-  { seed = true, capabilities = fullCapabilities(), limits, cachedServices = [], seedCached }: {
+  { seed = true, capabilities, limits, cachedServices = [], seedCached }: {
     seed?: boolean
-    capabilities?: NeoCapabilities
+    capabilities?: NeoCapabilities | null
     /** Device-reported NV_Limits.UserSetpoint_oC, as the owner's real hardware sends. */
     limits?: Record<string, number>
     /** Services already on the cached accessory before construction. */
@@ -96,7 +96,9 @@ function makeHarness(
     state,
     commands,
     controller,
-    capabilities,
+    capabilities: capabilities === null
+      ? undefined
+      : (capabilities ?? fullCapabilities()),
     cfg: { ...cfgOverrides },
     log: {
       debug: vi.fn(),
@@ -295,6 +297,33 @@ describe('masterAccessory', () => {
 
     await master.setFanMode(50)
     expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.FAN_MODE_MEDIUM_CONT)
+  })
+
+  it('maps TargetHeaterCoolerState writes across AUTO/HEAT/COOL and ignores unrecognized values', async () => {
+    const { commands, master, platform } = makeHarness()
+
+    await master.setTargetClimateMode(Characteristic.TargetHeaterCoolerState.AUTO)
+    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.CLIMATE_MODE_AUTO)
+
+    await master.setTargetClimateMode(Characteristic.TargetHeaterCoolerState.HEAT)
+    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.CLIMATE_MODE_HEAT)
+
+    await master.setTargetClimateMode(Characteristic.TargetHeaterCoolerState.COOL)
+    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.CLIMATE_MODE_COOL)
+
+    commands.run.mockClear()
+    await master.setTargetClimateMode(99)
+    expect(commands.run).not.toHaveBeenCalled()
+    expect(platform.log.debug).toHaveBeenCalledWith('Failed To Set Master Climate Mode -> ', 99)
+  })
+
+  it('defaults TargetHeaterCoolerState validValues to AUTO/HEAT/COOL when capabilities are absent', () => {
+    const { hvac } = makeHarness({}, { capabilities: null })
+    expect(hvac.getCharacteristic(Characteristic.TargetHeaterCoolerState).props.validValues).toEqual([
+      Characteristic.TargetHeaterCoolerState.AUTO,
+      Characteristic.TargetHeaterCoolerState.HEAT,
+      Characteristic.TargetHeaterCoolerState.COOL,
+    ])
   })
 
   it('refuses threshold and mode writes while offline', async () => {

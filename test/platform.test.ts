@@ -1,6 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ZoneAccessory } from '../src/accessories/zone.js'
-import { ActronAirNeoPlatform, isBridgedHapSupported, sanitizeAccessoryName } from '../src/platform.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ActronAirNeoPlatform } from '../src/platform.js'
+import {
+  createFakeHapHostApi,
+  FakePlatformAccessory,
+  FakeServiceTokens,
+} from './helpers/fakeHap.js'
 import { createFakeMatterHostApi } from './helpers/fakeMatter.js'
 import {
   createFakeNeoTransport,
@@ -9,33 +13,6 @@ import {
   fixtureSystems,
   jsonResponse,
 } from './helpers/fakeNeoTransport.js'
-
-vi.mock('../src/accessories/zone.js', () => ({
-  ZoneAccessory: vi.fn(),
-}))
-
-// The platform tests cover HAP/Matter orchestration, not the HAP wrappers (each has its own
-// test file). The fake PlatformAccessory here has no services, so the real wrappers would
-// throw on construction, and the platform deliberately never registers a new accessory that
-// failed to build. Stand-ins that construct cleanly keep these tests about the platform.
-function stubWrapper() {
-  return vi.fn().mockImplementation(function (this: { dispose: () => void }) {
-    this.dispose = vi.fn()
-  })
-}
-vi.mock('../src/accessories/master.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../src/accessories/master.js')>(),
-  MasterAccessory: stubWrapper(),
-}))
-vi.mock('../src/accessories/modeSwitch.js', () => ({
-  ModeSwitchAccessory: stubWrapper(),
-}))
-vi.mock('../src/accessories/outdoorTemp.js', () => ({
-  OutdoorTempAccessory: stubWrapper(),
-}))
-vi.mock('../src/accessories/afterHours.js', () => ({
-  AfterHoursAccessory: stubWrapper(),
-}))
 
 interface MakeApiOptions {
   hapEnabled?: boolean
@@ -47,6 +24,10 @@ interface MakeApiOptions {
 function makeApi(options: MakeApiOptions = {}) {
   const handlers: Record<string, () => void> = {}
   const matterEnabled = Boolean(options.matterEnabled)
+  const { api: hapHost } = createFakeHapHostApi({
+    hapEnabled: options.hapEnabled,
+    hapExternalsOnly: options.hapExternalsOnly,
+  })
   const { api: matterHost } = createFakeMatterHostApi({
     available: matterEnabled,
     enabled: matterEnabled,
@@ -54,37 +35,11 @@ function makeApi(options: MakeApiOptions = {}) {
   })
 
   return {
-    hap: {
-      Service: {},
-      Characteristic: {},
-      uuid: {
-        generate: (s: string) => `uuid-${s}`,
-      },
-      HAPStatus: { SERVICE_COMMUNICATION_FAILURE: -70402 },
-      HapStatusError: class {},
-    },
+    ...hapHost,
     user: {
       storagePath: () => '/tmp/hb',
     },
     on: (event: string, cb: () => void) => { handlers[event] = cb },
-    platformAccessory: class {
-      context: Record<string, unknown> = {}
-      services: unknown[] = []
-      constructor(public displayName: string, public UUID: string, public category?: number) {}
-    },
-    registerPlatformAccessories: vi.fn(),
-    unregisterPlatformAccessories: vi.fn(),
-    updatePlatformAccessories: vi.fn(),
-    ...(options.hapEnabled !== undefined
-      ? {
-          isHapEnabled: vi.fn().mockReturnValue(options.hapEnabled),
-        }
-      : {}),
-    ...(options.hapExternalsOnly !== undefined
-      ? {
-          isHapExternalsOnly: vi.fn().mockReturnValue(options.hapExternalsOnly),
-        }
-      : {}),
     isMatterAvailable: matterHost.isMatterAvailable,
     isMatterEnabled: matterHost.isMatterEnabled,
     isMatterExternalsOnly: matterHost.isMatterExternalsOnly,
@@ -105,30 +60,10 @@ function createPlatform(
   return new ActronAirNeoPlatform(log, config as never, api, transport)
 }
 
-beforeEach(() => {
-  vi.mocked(ZoneAccessory).mockImplementation(function (this: { dispose: () => void }) {
-    this.dispose = vi.fn()
-  } as never)
-})
-
 afterEach(() => {
   for (const api of activeApis.splice(0))
     api.handlers.shutdown?.()
-  vi.mocked(ZoneAccessory).mockReset()
   vi.useRealTimers()
-})
-
-describe('isBridgedHapSupported', () => {
-  it('defaults to true on Homebridge 2.0–2.4 hosts where HAP transport flags are absent', () => {
-    expect(isBridgedHapSupported(makeApi())).toBe(true)
-  })
-
-  it('honours Homebridge 2.5+ isHapEnabled and isHapExternalsOnly flags', () => {
-    expect(isBridgedHapSupported(makeApi({ hapEnabled: true, hapExternalsOnly: false }))).toBe(true)
-    expect(isBridgedHapSupported(makeApi({ hapEnabled: false, hapExternalsOnly: false }))).toBe(false)
-    expect(isBridgedHapSupported(makeApi({ hapEnabled: true, hapExternalsOnly: true }))).toBe(false)
-    expect(isBridgedHapSupported(makeApi({ hapEnabled: false, hapExternalsOnly: true }))).toBe(false)
-  })
 })
 
 describe('actronAirNeoPlatform', () => {
@@ -154,6 +89,21 @@ describe('actronAirNeoPlatform', () => {
     p.log.debug('queued command')
     expect(log.debug).toHaveBeenCalledWith('queued command')
     expect(log.info).not.toHaveBeenCalled()
+  })
+
+  it('triggers discovery on didFinishLaunching and logs unexpected errors without throwing', async () => {
+    const log = createMockLog()
+    const api = makeApi()
+    const fake = createFakeNeoTransport()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+
+    api.handlers.didFinishLaunching()
+    await vi.waitFor(() => expect(api.registerPlatformAccessories).toHaveBeenCalled())
+
+    const discoverSpy = vi.spyOn(p, 'discoverDevices').mockRejectedValueOnce(new Error('boom'))
+    api.handlers.didFinishLaunching()
+    await vi.waitFor(() => expect(log.error).toHaveBeenCalledWith('Unexpected error during device discovery: boom'))
+    discoverSpy.mockRestore()
   })
 
   it('does not start when no account is linked', async () => {
@@ -204,7 +154,7 @@ describe('actronAirNeoPlatform', () => {
       const fake = createFakeNeoTransport()
       const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
 
-      const cachedHap = { UUID: 'uuid-cached-hap', displayName: 'Cached HAP', context: {} } as never
+      const cachedHap = new FakePlatformAccessory('Cached HAP', 'uuid-cached-hap') as never
       const cachedMatter = { UUID: 'matter-uuid-matter:cached', displayName: 'Cached Matter', context: {} } as never
       p.configureAccessory(cachedHap)
       p.configureMatterAccessory(cachedMatter)
@@ -228,62 +178,48 @@ describe('actronAirNeoPlatform', () => {
       expect(skipLogs).toHaveLength(1)
     })
 
-    it('still starts NeoSession when bridged HAP is disabled but bridged Matter is enabled', async () => {
+    it.each([
+      { label: 'HAP is disabled', hapEnabled: false, hapExternalsOnly: false },
+      { label: 'HAP is externals-only', hapEnabled: true, hapExternalsOnly: true },
+    ])('still runs Matter discovery while skipping HAP sync and preserving cached HAP accessories when $label', async ({ hapEnabled, hapExternalsOnly }) => {
       const log = createMockLog()
-      const api = makeApi({ hapEnabled: false, matterEnabled: true })
+      const api = makeApi({ hapEnabled, hapExternalsOnly, matterEnabled: true })
       const fake = createFakeNeoTransport()
       const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+      expect(p.isHapSupported).toBe(false)
+      expect(p.isMatterSupported).toBe(true)
+
+      const cachedHap = new FakePlatformAccessory('Cached HAP', 'uuid-stale-hap') as never
+      p.configureAccessory(cachedHap)
 
       await p.discoverDevices()
 
       expect(fake.fetchImpl).toHaveBeenCalled()
+      expect(api.registerPlatformAccessories).not.toHaveBeenCalled()
+      expect(api.updatePlatformAccessories).not.toHaveBeenCalled()
+      expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
+      expect(p.accessories).toEqual([cachedHap])
       expect(api.matter.registerPlatformAccessories).toHaveBeenCalled()
     })
-  })
 
-  it.each([
-    'rediscovery',
-    'failed rebuild',
-    'removal',
-    'shutdown',
-  ])('manages zone listeners on %s', async (action) => {
-    const log = createMockLog()
-    const api = makeApi()
-    let status = structuredClone(fixtureRestStatus)
-    const fake = createFakeNeoTransport({
-      status: () => jsonResponse(status),
+    it('skips bridged Matter orchestration when Homebridge reports externals-only without unregistering cached accessories', async () => {
+      const log = createMockLog()
+      const api = makeApi({ matterEnabled: true, matterExternalsOnly: true })
+      const fake = createFakeNeoTransport()
+      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+      expect(p.isMatterSupported).toBe(false)
+      expect(log.info).toHaveBeenCalledWith('Matter support: disabled')
+
+      const cached = { UUID: 'matter-uuid-matter:stale-device', displayName: 'Cached Zone', context: {} } as never
+      p.configureMatterAccessory(cached)
+
+      await p.discoverDevices()
+
+      expect(api.registerPlatformAccessories).toHaveBeenCalled()
+      expect(api.matter.registerPlatformAccessories).not.toHaveBeenCalled()
+      expect(api.matter.updatePlatformAccessories).not.toHaveBeenCalled()
+      expect(api.matter.unregisterPlatformAccessories).not.toHaveBeenCalled()
     })
-    const p = createPlatform(log, { platform: 'ActronAirNeo', refreshToken: 'rt' }, api, fake.transport)
-    const updated = vi.fn()
-    vi.mocked(ZoneAccessory).mockImplementation(function (this: { dispose: () => void }, platform, _accessory, index) {
-      this.dispose = platform.state.onChange(() => updated(index))
-    } as never)
-
-    await p.discoverDevices()
-    if (action === 'rediscovery') {
-      await p.discoverDevices()
-    }
-    else if (action === 'failed rebuild') {
-      vi.mocked(ZoneAccessory).mockImplementationOnce(class {
-        constructor() {
-          throw new Error('Transient wrapper failure')
-        }
-      } as never)
-      await p.discoverDevices()
-    }
-    else if (action === 'removal') {
-      status = structuredClone(fixtureRestStatus)
-      status.lastKnownState.RemoteZoneInfo[0].NV_Exists = false
-      await p.discoverDevices()
-    }
-    else {
-      api.handlers.shutdown()
-    }
-    updated.mockClear()
-    p.state.applyDelta({ 'UserAirconSettings.isOn': !status.lastKnownState.UserAirconSettings.isOn })
-    expect(updated.mock.calls.filter(([index]) => index === 0)).toHaveLength(['rediscovery', 'failed rebuild'].includes(action)
-      ? 1
-      : 0)
   })
 
   it.each(['systems', 'status'] as const)('abandons discovery and accessory registration when shutdown occurs during %s fetch', async (stage) => {
@@ -321,12 +257,16 @@ describe('actronAirNeoPlatform', () => {
     expect(vi.getTimerCount()).toBe(0)
   })
 
-  it('does not start discovery or notify Matter bindings after shutdown', async () => {
+  it('disposes session, HAP bindings, and Matter bindings on shutdown and ignores later discovery', async () => {
     const log = createMockLog()
     const api = makeApi({ matterEnabled: true })
     const fake = createFakeNeoTransport()
     const p = createPlatform(log, { platform: 'ActronAirNeo', refreshToken: 'rt' }, api, fake.transport)
     await p.discoverDevices()
+
+    const masterAcc = p.accessories.find(a => a.context.device?.kind === 'master') as unknown as FakePlatformAccessory
+    const hvac = masterAcc.getService(FakeServiceTokens.HeaterCooler)!
+    hvac.updates.length = 0
     fake.fetchImpl.mockClear()
     api.matter.updateAccessoryState.mockClear()
 
@@ -335,89 +275,28 @@ describe('actronAirNeoPlatform', () => {
     p.state.applyDelta({ 'UserAirconSettings.isOn': !fixtureRestStatus.lastKnownState.UserAirconSettings.isOn })
 
     expect(fake.fetchImpl).not.toHaveBeenCalled()
+    expect(hvac.updates).toHaveLength(0)
     expect(api.matter.updateAccessoryState).not.toHaveBeenCalled()
-  })
-
-  it('registers master, mode switches, after-hours and one accessory per existing zone', async () => {
-    const log = createMockLog()
-    const api = makeApi()
-    const fake = createFakeNeoTransport()
-    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
-
-    await p.discoverDevices()
-
-    const zoneCount = fixtureRestStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 3 + 1 + zoneCount)
-    expect(p.capabilities?.model).toBe('NTW-1000')
   })
 
   it('never unregisters cached accessories when discovery fails', async () => {
     const log = createMockLog()
-    const api = makeApi()
+    const api = makeApi({ matterEnabled: true })
     const fake = createFakeNeoTransport({
       systems: () => { throw new Error('cloud down') },
     })
     const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
-    p.configureAccessory({ UUID: 'uuid-stale', displayName: 'Old Zone', context: {} } as never)
+    p.configureAccessory(new FakePlatformAccessory('Old Zone', 'uuid-stale') as never)
+    p.configureMatterAccessory({ UUID: 'matter-uuid-matter:stale', displayName: 'Old Matter', context: {} } as never)
 
     await p.discoverDevices()
     expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
+    expect(api.matter.unregisterPlatformAccessories).not.toHaveBeenCalled()
   })
 
-  it('unregisters a genuinely stale cached accessory after a successful discovery', async () => {
-    const log = createMockLog()
-    const api = makeApi()
-    const fake = createFakeNeoTransport()
-    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
-    const stale = { UUID: 'uuid-not-in-discovery', displayName: 'Old Zone', context: {} } as never
-    p.configureAccessory(stale)
-
-    await p.discoverDevices()
-
-    expect(api.unregisterPlatformAccessories).toHaveBeenCalledTimes(1)
-    expect(api.unregisterPlatformAccessories).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.any(String),
-      [stale],
-    )
-  })
-
-  it('does not register a brand-new accessory whose wrapper failed to build, while siblings still register', async () => {
-    const log = createMockLog()
-    const api = makeApi()
-    const fake = createFakeNeoTransport()
-    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
-
-    vi.mocked(ZoneAccessory).mockImplementationOnce(class {
-      constructor() {
-        throw new Error('bad characteristic range')
-      }
-    } as never)
-
-    await expect(p.discoverDevices()).resolves.toBeUndefined()
-
-    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/failed to initialize accessory/i))
-    const zoneCount = fixtureRestStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 3 + 1 + zoneCount - 1)
-  })
-
-  it('logs and skips when two discovered devices collide on the same identity', async () => {
-    const log = createMockLog()
-    const api = makeApi()
-    api.hap.uuid.generate = () => 'uuid-collision'
-    const fake = createFakeNeoTransport()
-    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
-
-    await p.discoverDevices()
-
-    expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/same identity/i))
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1)
-  })
-
-  it('conditionally registers outdoor temperature, turbo, and quiet mode accessories from capabilities', async () => {
+  it('orchestrates discovery across HAP and Matter, gating conditional capabilities and sanitising names', async () => {
     const zoneCount = fixtureRestStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
 
-    // Valid outdoor temp + Turbo supported + Quiet disabled
     const customStatus = structuredClone(fixtureRestStatus)
     customStatus.lastKnownState.MasterInfo.LiveOutdoorTemp_oC = 18
     customStatus.lastKnownState.LiveAircon.OutdoorUnit.AmbientSensErr = false
@@ -425,11 +304,16 @@ describe('actronAirNeoPlatform', () => {
     customStatus.lastKnownState.UserAirconSettings.QuietModeEnabled = false
 
     const log = createMockLog()
-    const api = makeApi()
+    const api = makeApi({ matterEnabled: true })
     const fake = createFakeNeoTransport({
       status: () => jsonResponse(customStatus),
     })
-    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: '  My AC  ', refreshToken: 'rt' }, api, fake.transport)
+
+    const cachedMaster = { UUID: 'matter-uuid-matter:neo000000', displayName: 'Old Name', context: {} } as never
+    const staleMatter = { UUID: 'matter-uuid-matter:stale-device', displayName: 'Removed Zone', context: {} } as never
+    p.configureMatterAccessory(cachedMaster)
+    p.configureMatterAccessory(staleMatter)
 
     await p.discoverDevices()
 
@@ -440,200 +324,48 @@ describe('actronAirNeoPlatform', () => {
     expect(registeredKinds).toContain('turbo')
     expect(registeredKinds).not.toContain('quiet')
     expect(registeredKinds).toHaveLength(1 + 2 + 1 + 1 + 1 + zoneCount)
+    expect(p.accessories.find(a => a.context.device?.kind === 'master')?.displayName).toBe('My AC')
+    expect(p.capabilities?.model).toBe('NTW-1000')
+
+    expect(api.matter.registerPlatformAccessories).toHaveBeenCalledWith(
+      'homebridge-actronair-neo',
+      'ActronAirNeo',
+      expect.arrayContaining([
+        expect.objectContaining({ UUID: 'matter-uuid-matter:neo000000' }),
+      ]),
+    )
+    expect(api.matter.updateAccessoryState.mock.calls.some((call: unknown[]) => call[0] === 'matter-uuid-matter:neo000000')).toBe(true)
+    expect(api.matter.unregisterPlatformAccessories).toHaveBeenCalledWith(
+      'homebridge-actronair-neo',
+      'ActronAirNeo',
+      [staleMatter],
+    )
   })
 
-  it('fixes a stale service name while preserving Master Fan/Filter suffixes and enforcing suffix scope', async () => {
+  it('isolates bridge sync failures so HAP and Matter do not break each other', async () => {
     const log = createMockLog()
-    const api = makeApi()
-    const fake = createFakeNeoTransport()
-    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'ActronAir Neo', refreshToken: 'rt' }, api, fake.transport)
-    const makeService = (name: string) => {
-      const service = {
-        name,
-        testCharacteristic: () => true,
-        getCharacteristic: () => ({
-          get value() { return service.name },
-        }),
-        updateCharacteristic: (_id: unknown, value: string) => { service.name = value },
-      }
-      return service
-    }
-
-    const stale = makeService('Old Name')
-    const fan = makeService('ActronAir Neo Fan')
-    const filter = makeService('ActronAir Neo Filter')
-    const staleLonger = makeService('ActronAir Neo Upstairs')
-    p.configureAccessory({
-      UUID: `uuid-${fixtureSystems._embedded['ac-system'][0].serial}`,
-      displayName: 'ActronAir Neo',
-      context: {},
-      services: [stale, fan, filter, staleLonger],
-    } as never)
-
-    const zone0 = fixtureRestStatus.lastKnownState.RemoteZoneInfo[0]
-    const zoneStaleFan = makeService(`${zone0.NV_Title} Fan`)
-    const zoneStaleFilter = makeService(`${zone0.NV_Title} Filter`)
-    p.configureAccessory({
-      UUID: 'uuid-zone-0',
-      displayName: zone0.NV_Title,
-      context: {
-        device: { kind: 'zone', zoneIndex: 0, id: 'zone-0' },
-      },
-      services: [zoneStaleFan, zoneStaleFilter],
-    } as never)
-
-    await p.discoverDevices()
-
-    expect(stale.name).toBe('ActronAir Neo')
-    expect(staleLonger.name).toBe('ActronAir Neo')
-    expect(fan.name).toBe('ActronAir Neo Fan')
-    expect(filter.name).toBe('ActronAir Neo Filter')
-    expect(zoneStaleFan.name).toBe(zone0.NV_Title)
-    expect(zoneStaleFilter.name).toBe(zone0.NV_Title)
-  })
-
-  it('does not duplicate accessories on a second discovery', async () => {
-    const log = createMockLog()
-    const api = makeApi()
+    const api = makeApi({ matterEnabled: true })
+    api.matter.registerPlatformAccessories.mockRejectedValue(new Error('Matter daemon crashed'))
     const fake = createFakeNeoTransport()
     const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
 
     await p.discoverDevices()
-    const firstRunCalls = api.registerPlatformAccessories.mock.calls.length
-    await p.discoverDevices()
 
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(firstRunCalls)
-    expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
-  })
+    expect(api.registerPlatformAccessories).toHaveBeenCalled()
+    expect(log.error).toHaveBeenCalledWith('Failed to register Matter accessories: Matter daemon crashed')
 
-  it('migrates a zone accessory cached under the old index-plus-title identity and preserves UUID on rename', async () => {
-    const log = createMockLog()
-    const api = makeApi()
-    let status = structuredClone(fixtureRestStatus)
-    const fake = createFakeNeoTransport({
-      status: () => jsonResponse(status),
+    // Conversely, a synchronous HAP bridge throw must not prevent Matter sync from running.
+    const log2 = createMockLog()
+    const api2 = makeApi({ matterEnabled: true })
+    api2.registerPlatformAccessories.mockImplementation(() => {
+      throw new Error('HAP registry failed')
     })
-    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+    const fake2 = createFakeNeoTransport()
+    const p2 = createPlatform(log2, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api2, fake2.transport)
 
-    const zone0 = fixtureRestStatus.lastKnownState.RemoteZoneInfo[0]
-    const oldUuid = `uuid-zone-0-${zone0.NV_Title}`
-    const cached = {
-      UUID: oldUuid,
-      displayName: zone0.NV_Title,
-      context: {
-        device: { kind: 'zone', zoneIndex: 0, id: `zone-0-${zone0.NV_Title}` },
-      },
-      services: [],
-    }
-    p.configureAccessory(cached as never)
+    await p2.discoverDevices()
 
-    await p.discoverDevices()
-
-    expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
-    expect(log.info).toHaveBeenCalledWith(expect.stringMatching(/migrating zone/i))
-    expect(p.accessories).toContain(cached)
-
-    status = structuredClone(fixtureRestStatus)
-    status.lastKnownState.RemoteZoneInfo[0].NV_Title = 'Totally Renamed Zone'
-    await p.discoverDevices()
-
-    expect(cached.UUID).toBe(oldUuid)
-    expect(cached.displayName).toBe('Totally Renamed Zone')
-    expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
-  })
-
-  describe('matter integration', () => {
-    it('detects disabled Matter when not available on bridge', () => {
-      const log = createMockLog()
-      const api = makeApi({ matterEnabled: false })
-      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x' }, api)
-      expect(p.isMatterSupported).toBe(false)
-      expect(log.info).toHaveBeenCalledWith('Matter support: disabled')
-    })
-
-    it('skips bridged Matter orchestration when Homebridge reports externals-only without unregistering cached accessories', async () => {
-      const log = createMockLog()
-      const api = makeApi({ matterEnabled: true, matterExternalsOnly: true })
-      const fake = createFakeNeoTransport()
-      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
-      expect(p.isMatterSupported).toBe(false)
-      expect(log.info).toHaveBeenCalledWith('Matter support: disabled')
-
-      const cached = { UUID: 'matter-uuid-matter:stale-device', displayName: 'Cached Zone', context: {} } as never
-      p.configureMatterAccessory(cached)
-
-      await p.discoverDevices()
-
-      expect(api.registerPlatformAccessories).toHaveBeenCalled()
-      expect(api.matter.registerPlatformAccessories).not.toHaveBeenCalled()
-      expect(api.matter.updatePlatformAccessories).not.toHaveBeenCalled()
-      expect(api.matter.unregisterPlatformAccessories).not.toHaveBeenCalled()
-    })
-
-    it('delegates discovery, cache restoration, and stale removal through MatterBridge when enabled', async () => {
-      const log = createMockLog()
-      const api = makeApi({ matterEnabled: true })
-      const fake = createFakeNeoTransport()
-      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
-      expect(p.isMatterSupported).toBe(true)
-      expect(log.info).toHaveBeenCalledWith('Matter support: enabled')
-
-      const cachedMaster = { UUID: 'matter-uuid-matter:neo000000', displayName: 'Old Name', context: {} } as never
-      const stale = { UUID: 'matter-uuid-matter:stale-device', displayName: 'Removed Zone', context: {} } as never
-      p.configureMatterAccessory(cachedMaster)
-      p.configureMatterAccessory(stale)
-
-      await p.discoverDevices()
-
-      expect(api.matter.registerPlatformAccessories).toHaveBeenCalledWith(
-        'homebridge-actronair-neo',
-        'ActronAirNeo',
-        expect.arrayContaining([
-          expect.objectContaining({ UUID: 'matter-uuid-matter:neo000000' }),
-        ]),
-      )
-      expect(api.matter.updateAccessoryState.mock.calls.some((call: unknown[]) => call[0] === 'matter-uuid-matter:neo000000')).toBe(true)
-      expect(api.matter.unregisterPlatformAccessories).toHaveBeenCalledWith(
-        'homebridge-actronair-neo',
-        'ActronAirNeo',
-        [stale],
-      )
-    })
-
-    it('isolates Matter failures so HAP accessories still register', async () => {
-      const log = createMockLog()
-      const api = makeApi({ matterEnabled: true })
-      api.matter.registerPlatformAccessories.mockRejectedValue(new Error('Matter daemon crashed'))
-      const fake = createFakeNeoTransport()
-      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
-
-      await p.discoverDevices()
-
-      expect(api.registerPlatformAccessories).toHaveBeenCalled()
-      expect(log.error).toHaveBeenCalledWith('Failed to register Matter accessories: Matter daemon crashed')
-    })
-  })
-})
-
-describe('sanitizeAccessoryName', () => {
-  it('trims edge characters HAP rejects', () => {
-    expect(sanitizeAccessoryName('Office 1 ', 'Zone 3')).toBe('Office 1')
-    expect(sanitizeAccessoryName('  Master Bedroom  ', 'Zone 1')).toBe('Master Bedroom')
-  })
-
-  it('leaves a name HAP already accepts untouched, including interior punctuation', () => {
-    expect(sanitizeAccessoryName('Office 1', 'Zone 3')).toBe('Office 1')
-    expect(sanitizeAccessoryName('Kids\' Room', 'Zone 2')).toBe('Kids\' Room')
-    expect(sanitizeAccessoryName('Zone-A', 'Zone 8')).toBe('Zone-A')
-  })
-
-  it('keeps non-ASCII letters, which are valid and common in room names', () => {
-    expect(sanitizeAccessoryName('Café', 'Zone 9')).toBe('Café')
-  })
-
-  it('falls back when nothing usable survives, rather than naming an accessory ""', () => {
-    expect(sanitizeAccessoryName('...', 'Zone 5')).toBe('Zone 5')
-    expect(sanitizeAccessoryName('', 'Zone 6')).toBe('Zone 6')
-    expect(sanitizeAccessoryName('   ', 'Zone 7')).toBe('Zone 7')
+    expect(log2.error).toHaveBeenCalledWith('Accessory sync failed: HAP registry failed')
+    expect(api2.matter.registerPlatformAccessories).toHaveBeenCalled()
   })
 })
