@@ -1,8 +1,18 @@
+import type { UserSetpointLimits } from './capabilities.js'
 import type { CommandQueue } from './commands.js'
 import type { ConsumedLeafPath } from './schemas.js'
+import type { ZoneSensorInfo } from './sensors.js'
 import type { ChangeListener, NeoState } from './state.js'
-import { getUsableMasterHumidity, getUsableMasterTemp, resolveSetpointBounds } from './capabilities.js'
-import { NEO_PATHS } from './schemas.js'
+import {
+  getUsableMasterHumidity,
+  getUsableMasterTemp,
+  getUsableZoneHumidity,
+  getUsableZoneTemp,
+  resolveSetpointBounds,
+  resolveZoneVariance,
+} from './capabilities.js'
+import { NEO_PATHS, zonePath } from './schemas.js'
+import { resolveZoneSensor } from './sensors.js'
 import { ClimateMode, CommandResult, CompressorMode, FanMode, NeoCommand } from './types.js'
 
 /** Structured failure reason carried by `NeoControlError` so protocol adapters map cleanly. */
@@ -366,6 +376,138 @@ export class NeoHvacController {
     if (durationSeconds !== null && durationSeconds !== undefined && durationSeconds > 0)
       await this.setAfterHoursDurationSeconds(durationSeconds)
     await this.setAfterHoursEnabled(true)
+  }
+
+  getZoneName(zoneIndex: number): string | undefined {
+    return this.state.read(zonePath(zoneIndex, 'NV_Title'))
+  }
+
+  /**
+   * Authoritative damper enablement from `UserAirconSettings.EnabledZones[zoneIndex]`.
+   * Reflects the zone's enabled state directly even when Master is off (switch-mode semantics).
+   */
+  isZoneEnabled(zoneIndex: number): boolean {
+    return this.state.read(NEO_PATHS.user.enabledZones)?.[zoneIndex] ?? false
+  }
+
+  /**
+   * Effective zone conditioning state (thermostat / HeaterCooler semantics): always false
+   * while Master is off. Optional `intent` overrides pre-command state after a write.
+   */
+  isZoneActive(zoneIndex: number, intent?: boolean): boolean {
+    if (!this.isMasterOn())
+      return false
+    return intent ?? this.isZoneEnabled(zoneIndex)
+  }
+
+  getZoneOperatingState(zoneIndex: number): MasterOperatingState {
+    if (!this.isZoneActive(zoneIndex))
+      return 'inactive'
+    return this.getMasterOperatingState()
+  }
+
+  getZoneTemperature(zoneIndex: number): number | undefined {
+    return getUsableZoneTemp(this.state, zoneIndex)
+  }
+
+  getZoneHumidity(zoneIndex: number): number | undefined {
+    return getUsableZoneHumidity(this.state, zoneIndex)
+  }
+
+  getZoneSensor(zoneIndex: number): ZoneSensorInfo {
+    return resolveZoneSensor(this.state, zoneIndex)
+  }
+
+  getZoneHeatSetpoint(zoneIndex: number): number | undefined {
+    return this.state.read(zonePath(zoneIndex, 'TemperatureSetpoint_Heat_oC'))
+  }
+
+  getZoneCoolSetpoint(zoneIndex: number): number | undefined {
+    return this.state.read(zonePath(zoneIndex, 'TemperatureSetpoint_Cool_oC'))
+  }
+
+  getZoneSetpointBounds(zoneIndex: number, mode: 'heat' | 'cool'): { min: number, max: number } {
+    return resolveSetpointBounds(this.state, mode, zoneIndex)
+  }
+
+  async setZoneEnabled(zoneIndex: number, enabled: boolean): Promise<void> {
+    this.assertValidZoneIndex(zoneIndex)
+    await this.runCommand(
+      enabled ? NeoCommand.ZONE_ENABLE : NeoCommand.ZONE_DISABLE,
+      { zoneIndex },
+    )
+  }
+
+  /**
+   * Clamps to live device setpoint bounds (`resolveSetpointBounds`) and nudges the Master
+   * heating setpoint when device-reported Setpoint Variance (`resolveZoneVariance`) requires it.
+   */
+  async setZoneHeatSetpoint(zoneIndex: number, tempC: number): Promise<number> {
+    return this.setZoneSetpoint(zoneIndex, 'heat', tempC)
+  }
+
+  /**
+   * Clamps to live device setpoint bounds (`resolveSetpointBounds`) and nudges the Master
+   * cooling setpoint when device-reported Setpoint Variance (`resolveZoneVariance`) requires it.
+   */
+  async setZoneCoolSetpoint(zoneIndex: number, tempC: number): Promise<number> {
+    return this.setZoneSetpoint(zoneIndex, 'cool', tempC)
+  }
+
+  private async setZoneSetpoint(
+    zoneIndex: number,
+    mode: 'heat' | 'cool',
+    tempC: number,
+  ): Promise<number> {
+    this.assertValidZoneIndex(zoneIndex)
+    if (!Number.isFinite(tempC))
+      throw new NeoControlError('invalid-value', `Invalid Zone ${mode} setpoint: ${tempC}`)
+    this.ensureOnline()
+
+    const bounds = resolveSetpointBounds(this.state, mode, zoneIndex)
+    const target = Math.min(Math.max(tempC, bounds.min), bounds.max)
+
+    const varianceSelector = mode === 'heat'
+      ? (limits: UserSetpointLimits): [number | undefined, number | undefined] => [
+          limits.VarianceBelowMasterHeat,
+          limits.VarianceAboveMasterHeat,
+        ]
+      : (limits: UserSetpointLimits): [number | undefined, number | undefined] => [
+          limits.VarianceBelowMasterCool,
+          limits.VarianceAboveMasterCool,
+        ]
+
+    const [below, above] = resolveZoneVariance(this.state, varianceSelector)
+    if (below > 0 || above > 0) {
+      const master = mode === 'heat'
+        ? this.state.read(NEO_PATHS.user.heatSetpoint)
+        : this.state.read(NEO_PATHS.user.coolSetpoint)
+      if (master !== undefined) {
+        const min = master - below
+        const max = master + above
+        if (target < min || target > max) {
+          const nudgedMaster = target < min
+            ? target + below
+            : target - above
+          if (mode === 'heat')
+            await this.runCommand(NeoCommand.HEAT_SET_POINT, { heatTemp: nudgedMaster })
+          else
+            await this.runCommand(NeoCommand.COOL_SET_POINT, { coolTemp: nudgedMaster })
+        }
+      }
+    }
+
+    if (mode === 'heat')
+      await this.runCommand(NeoCommand.ZONE_HEAT_SET_POINT, { heatTemp: target, zoneIndex })
+    else
+      await this.runCommand(NeoCommand.ZONE_COOL_SET_POINT, { coolTemp: target, zoneIndex })
+
+    return target
+  }
+
+  private assertValidZoneIndex(zoneIndex: number): void {
+    if (!Number.isInteger(zoneIndex) || zoneIndex < 0)
+      throw new NeoControlError('invalid-value', `Invalid Zone index: ${zoneIndex}`)
   }
 
   private ensureOnline(): void {

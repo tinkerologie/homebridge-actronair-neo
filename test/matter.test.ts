@@ -401,6 +401,129 @@ describe('matter layer', () => {
       )
     })
 
+    it('switch mode reflects EnabledZones directly even when Master is off, while thermostat mode reports Off', () => {
+      // Fixture: Master isOn === false, EnabledZones[0] === true, EnabledZones[1] === false
+      const { platform: switchPlatform, matterApi: switchMatter } = makePlatform({ zonesAsHeaterCoolers: false })
+      const { accessory: swZone0, binding: swBinding0 } = buildZoneMatterAccessory(switchPlatform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      const { accessory: swZone1 } = buildZoneMatterAccessory(switchPlatform, {
+        id: 'zone-1',
+        displayName: 'Zone B',
+        kind: 'zone',
+        zoneIndex: 1,
+      })
+
+      expect(swZone0.clusters?.onOff?.onOff).toBe(true)
+      expect(swZone1.clusters?.onOff?.onOff).toBe(false)
+
+      // EnabledZones delta while Master remains off updates switch state accurately
+      ;(switchPlatform as { state: NeoState }).state.applyDelta({
+        'UserAirconSettings.EnabledZones': [
+          false,
+          true,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false,
+        ],
+      })
+      switchMatter.updateAccessoryState.mockClear()
+      swBinding0.update(new Set(['UserAirconSettings.EnabledZones']))
+      expect(switchMatter.updateAccessoryState).toHaveBeenCalledWith(
+        swBinding0.uuid,
+        'onOff',
+        { onOff: false },
+      )
+
+      // Thermostat mode still reports Off (0) when Master is off even though EnabledZones[0] is true
+      const { platform: thermoPlatform } = makePlatform({ zonesAsHeaterCoolers: true })
+      const { accessory: thermoZone0 } = buildZoneMatterAccessory(thermoPlatform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      expect(thermoZone0.clusters?.thermostat?.systemMode).toBe(0)
+    })
+
+    it('never falls back to unconsumed ZonePosition when EnabledZones omits a zone', () => {
+      // Fixture RemoteZoneInfo[0] has raw ZonePosition: 20
+      const { platform: switchPlatform } = makePlatform({ zonesAsHeaterCoolers: false })
+      ;(switchPlatform as { state: NeoState }).state.applyDelta({
+        'UserAirconSettings.isOn': true,
+        'UserAirconSettings.EnabledZones': [],
+      })
+      const { accessory: swZone } = buildZoneMatterAccessory(switchPlatform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      expect(swZone.clusters?.onOff?.onOff).toBe(false)
+
+      const { platform: thermoPlatform } = makePlatform({ zonesAsHeaterCoolers: true })
+      ;(thermoPlatform as { state: NeoState }).state.applyDelta({
+        'UserAirconSettings.isOn': true,
+        'UserAirconSettings.EnabledZones': [],
+      })
+      const { accessory: thermoZone } = buildZoneMatterAccessory(thermoPlatform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      expect(thermoZone.clusters?.thermostat?.systemMode).toBe(0)
+    })
+
+    it('resolves live NV_Limits at setpoint write time while continuing to clamp cluster updates to registered limits', async () => {
+      const { platform, commands, matterApi } = makePlatform({ zonesAsHeaterCoolers: true })
+      const state = (platform as { state: NeoState }).state
+      state.applyDelta({ 'UserAirconSettings.ZoneTemperatureSetpointVariance_oC': 0 })
+
+      // Built with fixture NV_Limits: 16..30 (registered limits: 1600..3000)
+      const { accessory, binding } = buildZoneMatterAccessory(platform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      const handlers = accessory.handlers!.thermostat!
+
+      // Narrow NV_Limits live after build -> write clamps to live 27 / 18
+      state.applyDelta({
+        'NV_Limits.UserSetpoint_oC.setCool_Max': 27,
+        'NV_Limits.UserSetpoint_oC.setHeat_Min': 18,
+      })
+      await handlers.occupiedCoolingSetpointChange!({ occupiedCoolingSetpoint: 2900 })
+      expect(commands.run).toHaveBeenCalledWith(NeoCommand.ZONE_COOL_SET_POINT, { coolTemp: 27, zoneIndex: 0 })
+
+      await handlers.occupiedHeatingSetpointChange!({ occupiedHeatingSetpoint: 1700 })
+      expect(commands.run).toHaveBeenCalledWith(NeoCommand.ZONE_HEAT_SET_POINT, { heatTemp: 18, zoneIndex: 0 })
+
+      // Widen NV_Limits live after build -> write honours live 31, while cluster push still clamps to registered 3000
+      state.applyDelta({
+        'NV_Limits.UserSetpoint_oC.setCool_Max': 31,
+        'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 31,
+      })
+      commands.run.mockClear()
+      await handlers.occupiedCoolingSetpointChange!({ occupiedCoolingSetpoint: 3100 })
+      expect(commands.run).toHaveBeenCalledWith(NeoCommand.ZONE_COOL_SET_POINT, { coolTemp: 31, zoneIndex: 0 })
+
+      matterApi.updateAccessoryState.mockClear()
+      binding.update(new Set(['RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC']))
+      expect(matterApi.updateAccessoryState).toHaveBeenCalledWith(
+        binding.uuid,
+        'thermostat',
+        { occupiedCoolingSetpoint: 3000 },
+      )
+    })
+
     it('truncates switch-mode zone part names to the Matter string limit', () => {
       const { platform } = makePlatform({ zonesAsHeaterCoolers: false })
       const { accessory } = buildZoneMatterAccessory(platform, {
@@ -926,20 +1049,39 @@ describe('matter protocol status error translation (Homebridge 2.5+ and 2.0-2.4 
       displayName: 'After Hours',
       kind: 'afterHours',
     })
+    const { accessory: zoneThermoAcc } = buildZoneMatterAccessory(platform, {
+      id: 'zone-0',
+      displayName: 'Zone A',
+      kind: 'zone',
+      zoneIndex: 0,
+    })
+    const { platform: switchPlatform } = makePlatform({ zonesAsHeaterCoolers: false }, { withMatterStatus: true })
+    const { accessory: zoneSwitchAcc } = buildZoneMatterAccessory(switchPlatform, {
+      id: 'zone-0',
+      displayName: 'Zone A',
+      kind: 'zone',
+      zoneIndex: 0,
+    })
 
     // invalid-state -> status.InvalidInState (turning fan off while in COOL mode)
     const fanHandlers = masterAcc.parts!.find(p => p.id === 'fan')!.handlers!.fanControl!
     await expect(fanHandlers.fanModeChange!({ fanMode: 0 })).rejects.toBeInstanceOf(status.InvalidInState)
 
-    // offline -> status.Failure
+    // offline -> status.Failure (including zone thermostat and zone switch)
     ;(platform as { state: NeoState }).state.setCloudConnected(false)
+    ;(switchPlatform as { state: NeoState }).state.setCloudConnected(false)
     await expect(switchAcc.handlers!.onOff!.on!()).rejects.toBeInstanceOf(status.Failure)
     await expect(valveAcc.handlers!.valveConfigurationAndControl!.close!()).rejects.toBeInstanceOf(status.Failure)
+    await expect(zoneThermoAcc.handlers!.thermostat!.systemModeChange!({ systemMode: 3 })).rejects.toBeInstanceOf(status.Failure)
+    await expect(zoneThermoAcc.handlers!.thermostat!.occupiedCoolingSetpointChange!({ occupiedCoolingSetpoint: 2400 })).rejects.toBeInstanceOf(status.Failure)
+    await expect(zoneSwitchAcc.handlers!.onOff!.on!()).rejects.toMatchObject({ code: 'Failure' })
 
     // rejected (FAILURE) -> status.Failure
     ;(platform as { state: NeoState }).state.setCloudConnected(true)
     commands.run.mockResolvedValueOnce(CommandResult.FAILURE)
     await expect(switchAcc.handlers!.onOff!.off!()).rejects.toBeInstanceOf(status.Failure)
+    commands.run.mockResolvedValueOnce(CommandResult.FAILURE)
+    await expect(zoneThermoAcc.handlers!.thermostat!.occupiedHeatingSetpointChange!({ occupiedHeatingSetpoint: 2100 })).rejects.toBeInstanceOf(status.Failure)
 
     // timeout & invalid-value -> status.Timeout & status.InvalidAction
     expect(toMatterControlError(platform, new NeoControlError('timeout', 'timed out'))).toBeInstanceOf(status.Timeout)

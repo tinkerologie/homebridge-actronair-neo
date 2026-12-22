@@ -2,7 +2,6 @@ import type { MatterAccessory } from 'homebridge'
 import type { ActronAirNeoPlatform } from '../platform.js'
 import type { CachedThermostatAttributes } from './thermostat.js'
 import { NeoControlError } from '../neo/controller.js'
-import { CommandResult } from '../neo/types.js'
 
 export interface MatterBinding {
   readonly uuid: string
@@ -72,15 +71,5 @@ export async function runMatterControl<T>(
     if (error instanceof NeoControlError)
       throw toMatterControlError(platform, error)
     throw error
-  }
-}
-
-/** Legacy helper kept until zone Matter adapter migrates onto NeoHvacController (#73). */
-export function assertMatterCommandSuccess(platform: ActronAirNeoPlatform, result: CommandResult): void {
-  if (result !== CommandResult.SUCCESS) {
-    if (platform.api.matter?.status?.Failure) {
-      throw new platform.api.matter.status.Failure('Command failed to apply to ActronAir system')
-    }
-    throw new Error('Command failed to apply to ActronAir system')
   }
 }

@@ -13,13 +13,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Introduced a shared `NeoHvacController` and typed `NeoControlError` for Master, Fan, Mode Switches (Away, Quiet, Continuous Mode, Turbo), and After-Hours across HomeKit and Matter. HomeKit adapters translate control errors to HAP service communication failures and Matter adapters translate them to Homebridge 2.5+ `api.matter.status` protocol status errors (falling back safely to standard errors on Homebridge 2.0–2.4). (#67)
+- Introduced a shared `NeoHvacController` and typed `NeoControlError` for Master, Fan, Mode Switches (Away, Quiet, Continuous Mode, Turbo), After-Hours, and Zones across HomeKit and Matter, removing the legacy per-protocol command-result assertion helpers. HomeKit adapters translate control errors to HAP service communication failures and Matter adapters translate them to Homebridge 2.5+ `api.matter.status` protocol status errors (falling back safely to standard errors on Homebridge 2.0–2.4). (#67, #73)
 - Removed the unused OAuth2 device-code flow and schema from runtime authentication (`NeoAuth`), leaving the Homebridge settings UI server as the sole owner of interactive account linking.
 - Raised the declared Node.js 22 engine floor to `^22.12.0 || ^24 || ^26` to match Homebridge 2.5's runtime requirement.
 - Consolidated the HomeKit accessory test harnesses into a shared fake HAP test adapter and removed all remaining runtime value imports from `homebridge` in the test suite.
 
 ### Fixed
 
+- Resolved Matter Zone behavioural drifts against HomeKit: switch-mode Matter zones now reflect damper enablement (`EnabledZones`) directly even when the Master unit is powered off (while thermostat-mode zones still report Off when Master is off), removed the unconsumed `ZonePosition` fallback from Matter zone state reads, and zone setpoint writes in both HomeKit and Matter now evaluate live device setpoint bounds and device-reported Setpoint Variance at write time (while Matter continues clamping cluster updates to its registered limits). (#73)
 - Unified ActronAir status snapshot schemas and MQTT `status-change` delta validation under a single consumed-field registry with exported typed state paths. Identifier and string fields now apply identical validation across REST and MQTT (rejecting `null` values for REST resync instead of coercing them to literal `"null"` strings), live `UserAirconSettings.ModeSupport` MQTT deltas are now validated and applied, and three unread status fields (`MasterInfo.ControlAllZones`, `LiveAircon.CompressorChasingTemperature`, `LiveAircon.CompressorLiveTemperature`) are no longer validated while unknown upstream fields still pass through untouched. (#65)
 
 ## [1.3.4] - 2026-11-25

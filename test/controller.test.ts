@@ -544,3 +544,291 @@ describe('neoHvacController — Mode Switches and After-Hours', () => {
     })
   })
 })
+
+describe('neoHvacController — Zones (enablement, operating state, sensors, and setpoints)', () => {
+  it('reads Zone enablement from EnabledZones even when Master is off, while active/operating state require Master on', () => {
+    const { state, controller } = createHarness()
+
+    // Fixture: EnabledZones[0] === true, EnabledZones[1] === false, Master isOn === true, COOL + running fan
+    expect(controller.getZoneName(0)).toBe('Zone A')
+    expect(controller.isZoneEnabled(0)).toBe(true)
+    expect(controller.isZoneEnabled(1)).toBe(false)
+    expect(controller.isZoneActive(0)).toBe(true)
+    expect(controller.isZoneActive(1)).toBe(false)
+    expect(controller.getZoneOperatingState(0)).toBe('cooling')
+    expect(controller.getZoneOperatingState(1)).toBe('inactive')
+
+    // Commanded intent overrides pre-command state while Master is on
+    expect(controller.isZoneActive(1, true)).toBe(true)
+    expect(controller.isZoneActive(0, false)).toBe(false)
+
+    // Master switches to heating
+    state.applyDelta({ 'LiveAircon.CompressorMode': 'HEAT' })
+    expect(controller.getZoneOperatingState(0)).toBe('heating')
+
+    // Fan stops while Master is on -> zone idles
+    state.applyDelta({ 'LiveAircon.AmRunningFan': false })
+    expect(controller.getZoneOperatingState(0)).toBe('idle')
+
+    // Turning Master off leaves damper EnabledZones[0] true, but zone is inactive (even with intent=true)
+    state.applyDelta({ 'UserAirconSettings.isOn': false })
+    expect(controller.isZoneEnabled(0)).toBe(true)
+    expect(controller.isZoneActive(0)).toBe(false)
+    expect(controller.isZoneActive(0, true)).toBe(false)
+    expect(controller.getZoneOperatingState(0)).toBe('inactive')
+  })
+
+  it('never falls back to unconsumed ZonePosition when EnabledZones has no entry for a zone', () => {
+    const tree = createTree({
+      UserAirconSettings: {
+        ...fixtureTree.UserAirconSettings,
+        isOn: true,
+        EnabledZones: [],
+      },
+    })
+    // Fixture RemoteZoneInfo[0] has raw ZonePosition: 20 on the wire, which is unconsumed
+    const { controller } = createHarness({ tree })
+
+    expect(controller.isZoneEnabled(0)).toBe(false)
+    expect(controller.isZoneActive(0)).toBe(false)
+  })
+
+  it('reads Zone temperature, humidity, sensor info, setpoints, and bounds', () => {
+    const { controller } = createHarness()
+
+    // Fixture Zone 0 ("Zone A"): LiveTemp_oC 21.2, LiveHumidity_pc 66.5, Heat 21.5, Cool 23, wireless 52%
+    expect(controller.getZoneTemperature(0)).toBe(21.2)
+    expect(controller.getZoneHumidity(0)).toBe(66.5)
+    expect(controller.getZoneHeatSetpoint(0)).toBe(21.5)
+    expect(controller.getZoneCoolSetpoint(0)).toBe(23)
+    expect(controller.getZoneSetpointBounds(0, 'heat')).toEqual({ min: 16, max: 30 })
+    expect(controller.getZoneSetpointBounds(0, 'cool')).toEqual({ min: 16, max: 30 })
+    expect(controller.getZoneSensor(0)).toMatchObject({ kind: 'wireless', batteryPct: 52, connected: true })
+    // Fixture Zone 4 ("Zone E"): wired C1 sensor
+    expect(controller.getZoneSensor(4)).toMatchObject({ kind: 'wired', connected: true })
+  })
+
+  it('enables and disables a Zone via CommandQueue, validating zoneIndex and cloud connectivity', async () => {
+    const { state, commands, controller, sendCommand } = createHarness()
+    commands.syncEnabledZones(state.read(NEO_PATHS.user.enabledZones) ?? [])
+
+    await controller.setZoneEnabled(1, true)
+    expect(lastCommandBody(sendCommand)['UserAirconSettings.EnabledZones']).toEqual([
+      true,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+    ])
+
+    await controller.setZoneEnabled(0, false)
+    expect(lastCommandBody(sendCommand)['UserAirconSettings.EnabledZones']).toEqual([
+      false,
+      true,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+    ])
+
+    await expect(controller.setZoneEnabled(-1, true)).rejects.toMatchObject({
+      name: 'NeoControlError',
+      reason: 'invalid-value',
+    })
+    await expect(controller.setZoneEnabled(1.5, true)).rejects.toMatchObject({
+      name: 'NeoControlError',
+      reason: 'invalid-value',
+    })
+
+    state.setCloudConnected(false)
+    sendCommand.mockClear()
+    await expect(controller.setZoneEnabled(0, true)).rejects.toMatchObject({
+      name: 'NeoControlError',
+      reason: 'offline',
+    })
+    expect(sendCommand).not.toHaveBeenCalled()
+  })
+
+  it('clamps Zone setpoints against live NV_Limits at write time and falls back to built-in bounds when NV_Limits is absent', async () => {
+    const { state, controller, sendCommand } = createHarness()
+    // Disable variance so we observe pure bounds clamping first
+    state.applyDelta({ 'UserAirconSettings.ZoneTemperatureSetpointVariance_oC': 0 })
+
+    // Fixture NV_Limits: 16..30 for both heat and cool
+    expect(await controller.setZoneCoolSetpoint(0, 35)).toBe(30)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 30 })
+
+    expect(await controller.setZoneHeatSetpoint(1, 5)).toBe(16)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[1].TemperatureSetpoint_Heat_oC': 16 })
+
+    // Live NV_Limits update after construction takes effect immediately on the next write
+    state.applyDelta({
+      'NV_Limits.UserSetpoint_oC.setCool_Max': 27,
+      'NV_Limits.UserSetpoint_oC.setHeat_Min': 18,
+    })
+    expect(await controller.setZoneCoolSetpoint(0, 29)).toBe(27)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 27 })
+
+    expect(await controller.setZoneHeatSetpoint(1, 17)).toBe(18)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[1].TemperatureSetpoint_Heat_oC': 18 })
+
+    // Widening NV_Limits also takes effect live
+    state.applyDelta({ 'NV_Limits.UserSetpoint_oC.setCool_Max': 31 })
+    expect(await controller.setZoneCoolSetpoint(0, 30.5)).toBe(30.5)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 30.5 })
+
+    // Without NV_Limits at all, falls back to built-in cool 20..32 / heat 10..26
+    const noLimitsTree = createTree({
+      UserAirconSettings: {
+        ...fixtureTree.UserAirconSettings,
+        ZoneTemperatureSetpointVariance_oC: 0,
+      },
+    })
+    delete noLimitsTree.NV_Limits
+    const { controller: noLimitsController, sendCommand: noLimitsSend } = createHarness({ tree: noLimitsTree })
+
+    expect(await noLimitsController.setZoneCoolSetpoint(0, 31)).toBe(31)
+    expect(lastCommandBody(noLimitsSend)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 31 })
+
+    expect(await noLimitsController.setZoneCoolSetpoint(0, 50)).toBe(32)
+    expect(lastCommandBody(noLimitsSend)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 32 })
+  })
+
+  it('honours symmetric ZoneTemperatureSetpointVariance_oC when NV_Limits variances are 0, nudging Master above and below the band', async () => {
+    // Master cool setpoint is 22, heat is 18; fixture NV_Limits variances are 0 and symmetric variance is 2
+    const { controller, sendCommand } = createHarness()
+
+    // Within band [20, 24] -> no Master nudge
+    await controller.setZoneCoolSetpoint(0, 23)
+    expect(sendCommand).toHaveBeenCalledTimes(1)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 23 })
+
+    // Above band [20, 24] -> Master nudged to 28 - 2 = 26, then zone set to 28
+    sendCommand.mockClear()
+    expect(await controller.setZoneCoolSetpoint(0, 28)).toBe(28)
+    expect(sendCommand).toHaveBeenCalledTimes(2)
+    expect((sendCommand.mock.calls[0][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Cool_oC': 26 })
+    expect((sendCommand.mock.calls[1][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 28 })
+
+    // Below band [20, 24] -> Master nudged to 17 + 2 = 19, then zone set to 17
+    sendCommand.mockClear()
+    expect(await controller.setZoneCoolSetpoint(0, 17)).toBe(17)
+    expect(sendCommand).toHaveBeenCalledTimes(2)
+    expect((sendCommand.mock.calls[0][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Cool_oC': 19 })
+    expect((sendCommand.mock.calls[1][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 17 })
+
+    // Heating below band [16, 20] (Master heat is 18 -> 22 is above) -> Master nudged to 22 - 2 = 20
+    sendCommand.mockClear()
+    expect(await controller.setZoneHeatSetpoint(0, 22)).toBe(22)
+    expect(sendCommand).toHaveBeenCalledTimes(2)
+    expect((sendCommand.mock.calls[0][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Heat_oC': 20 })
+    expect((sendCommand.mock.calls[1][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Heat_oC': 22 })
+  })
+
+  it('prefers non-zero NV_Limits per-mode variance over symmetric variance (including string-coerced limits)', async () => {
+    const raw = JSON.parse(readFileSync('test/fixtures/rest-status.json', 'utf8'))
+    Object.assign(raw.lastKnownState.NV_Limits.UserSetpoint_oC, {
+      VarianceAboveMasterCool: '3',
+      VarianceBelowMasterCool: '2',
+      VarianceAboveMasterHeat: '2',
+      VarianceBelowMasterHeat: '2',
+    })
+    raw.lastKnownState.UserAirconSettings.TemperatureSetpoint_Cool_oC = 22
+    raw.lastKnownState.UserAirconSettings.TemperatureSetpoint_Heat_oC = 22
+    const parsed = StatusResponseSchema.parse(raw).lastKnownState
+    const { controller, sendCommand } = createHarness({ tree: parsed })
+
+    // Cool above band [20, 25]: 28 moves Master to 28 - 3 = 25 (numeric arithmetic, not string concat)
+    await controller.setZoneCoolSetpoint(0, 28)
+    expect((sendCommand.mock.calls[0][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Cool_oC': 25 })
+
+    // Cool below band [20, 25]: 17 moves Master to 17 + 2 = 19 (not "172")
+    sendCommand.mockClear()
+    await controller.setZoneCoolSetpoint(0, 17)
+    expect((sendCommand.mock.calls[0][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Cool_oC': 19 })
+
+    // Heat below band [20, 24]: 18 moves Master to 18 + 2 = 20
+    sendCommand.mockClear()
+    await controller.setZoneHeatSetpoint(0, 18)
+    expect((sendCommand.mock.calls[0][1] as { command: Record<string, unknown> }).command)
+      .toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Heat_oC': 20 })
+  })
+
+  it('skips Master nudging when all variances are zero/absent or when Master setpoint is absent', async () => {
+    const tree = createTree({
+      UserAirconSettings: {
+        ...fixtureTree.UserAirconSettings,
+        TemperatureSetpoint_Cool_oC: undefined,
+      },
+    })
+    const { state, controller, sendCommand } = createHarness({ tree })
+
+    // Master cool setpoint is absent -> no nudge even though symmetric variance is 2
+    await controller.setZoneCoolSetpoint(0, 28)
+    expect(sendCommand).toHaveBeenCalledTimes(1)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 28 })
+
+    // Absent symmetric variance and zero NV_Limits variances -> no nudge
+    const noVarTree = createTree({
+      UserAirconSettings: {
+        ...fixtureTree.UserAirconSettings,
+        TemperatureSetpoint_Cool_oC: 22,
+        ZoneTemperatureSetpointVariance_oC: undefined,
+      },
+    })
+    state.replace(noVarTree)
+    sendCommand.mockClear()
+    await controller.setZoneCoolSetpoint(0, 28)
+    expect(sendCommand).toHaveBeenCalledTimes(1)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 28 })
+  })
+
+  it('aborts Zone setpoint write without sending Zone command when Master nudge fails or input/connectivity is invalid', async () => {
+    const sendCommand = vi.fn(async () => ({ type: 'nack' }))
+    const { state, controller } = createHarness({ sendCommand })
+
+    // Master cool is 22, symmetric variance 2 -> 28 triggers Master nudge first, which nacks
+    await expect(controller.setZoneCoolSetpoint(0, 28)).rejects.toMatchObject({
+      name: 'NeoControlError',
+      reason: 'rejected',
+    })
+    expect(sendCommand).toHaveBeenCalledTimes(1)
+    expect(lastCommandBody(sendCommand)).toMatchObject({ 'UserAirconSettings.TemperatureSetpoint_Cool_oC': 26 })
+
+    // Invalid inputs
+    await expect(controller.setZoneHeatSetpoint(0, Number.NaN)).rejects.toMatchObject({
+      name: 'NeoControlError',
+      reason: 'invalid-value',
+    })
+    await expect(controller.setZoneCoolSetpoint(0, Number.POSITIVE_INFINITY)).rejects.toMatchObject({
+      name: 'NeoControlError',
+      reason: 'invalid-value',
+    })
+    await expect(controller.setZoneHeatSetpoint(-1, 20)).rejects.toMatchObject({
+      name: 'NeoControlError',
+      reason: 'invalid-value',
+    })
+
+    // Offline pre-check
+    state.setCloudConnected(false)
+    sendCommand.mockClear()
+    await expect(controller.setZoneCoolSetpoint(0, 28)).rejects.toMatchObject({
+      name: 'NeoControlError',
+      reason: 'offline',
+    })
+    expect(sendCommand).not.toHaveBeenCalled()
+  })
+})
