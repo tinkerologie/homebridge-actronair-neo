@@ -1,20 +1,23 @@
-import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ZoneAccessory } from '../src/accessories/zone.js'
-import { NeoAuthRevokedError } from '../src/neo/auth.js'
-import { NeoMqtt } from '../src/neo/mqtt.js'
-import { NeoCommand } from '../src/neo/types.js'
-import { ActronAirNeoPlatform, sanitizeAccessoryName } from '../src/platform.js'
+import { ActronAirNeoPlatform, isBridgedHapSupported, sanitizeAccessoryName } from '../src/platform.js'
 import { createFakeMatterHostApi } from './helpers/fakeMatter.js'
+import {
+  createFakeNeoTransport,
+  createMockLog,
+  fixtureRestStatus,
+  fixtureSystems,
+  jsonResponse,
+} from './helpers/fakeNeoTransport.js'
 
 vi.mock('../src/accessories/zone.js', () => ({
   ZoneAccessory: vi.fn(),
 }))
 
-// The platform tests cover orchestration, not the HAP wrappers (each has its own test file).
-// The fake PlatformAccessory here has no services, so the real wrappers would throw on
-// construction, and the platform deliberately never registers a new accessory that failed to
-// build. Stand-ins that construct cleanly keep these tests about the platform.
+// The platform tests cover HAP/Matter orchestration, not the HAP wrappers (each has its own
+// test file). The fake PlatformAccessory here has no services, so the real wrappers would
+// throw on construction, and the platform deliberately never registers a new accessory that
+// failed to build. Stand-ins that construct cleanly keep these tests about the platform.
 function stubWrapper() {
   return vi.fn().mockImplementation(function (this: { dispose: () => void }) {
     this.dispose = vi.fn()
@@ -34,24 +37,19 @@ vi.mock('../src/accessories/afterHours.js', () => ({
   AfterHoursAccessory: stubWrapper(),
 }))
 
-vi.mock('../src/neo/mqtt.js', () => ({
-  NeoMqtt: vi.fn().mockImplementation(function NeoMqtt(this: Record<string, unknown>, opts: { onHealthChange?: (healthy: boolean) => void }) {
-    this.start = vi.fn().mockResolvedValue(undefined)
-    this.stop = vi.fn()
-    this.healthy = false
-    this.opts = opts
-  }),
-}))
+interface MakeApiOptions {
+  hapEnabled?: boolean
+  hapExternalsOnly?: boolean
+  matterEnabled?: boolean
+  matterExternalsOnly?: boolean
+}
 
-const restStatus = JSON.parse(readFileSync('test/fixtures/rest-status.json', 'utf8'))
-const systems = JSON.parse(readFileSync('test/fixtures/ac-systems.json', 'utf8'))
-
-function makeApi(options: { matterEnabled?: boolean, matterExternalsOnly?: boolean } = {}) {
+function makeApi(options: MakeApiOptions = {}) {
   const handlers: Record<string, () => void> = {}
-  const enabled = Boolean(options.matterEnabled)
+  const matterEnabled = Boolean(options.matterEnabled)
   const { api: matterHost } = createFakeMatterHostApi({
-    available: enabled,
-    enabled,
+    available: matterEnabled,
+    enabled: matterEnabled,
     externalsOnly: options.matterExternalsOnly ?? false,
   })
 
@@ -77,6 +75,16 @@ function makeApi(options: { matterEnabled?: boolean, matterExternalsOnly?: boole
     registerPlatformAccessories: vi.fn(),
     unregisterPlatformAccessories: vi.fn(),
     updatePlatformAccessories: vi.fn(),
+    ...(options.hapEnabled !== undefined
+      ? {
+          isHapEnabled: vi.fn().mockReturnValue(options.hapEnabled),
+        }
+      : {}),
+    ...(options.hapExternalsOnly !== undefined
+      ? {
+          isHapExternalsOnly: vi.fn().mockReturnValue(options.hapExternalsOnly),
+        }
+      : {}),
     isMatterAvailable: matterHost.isMatterAvailable,
     isMatterEnabled: matterHost.isMatterEnabled,
     isMatterExternalsOnly: matterHost.isMatterExternalsOnly,
@@ -85,13 +93,17 @@ function makeApi(options: { matterEnabled?: boolean, matterExternalsOnly?: boole
   } as never
 }
 
-const log = Object.assign(vi.fn(), {
-  debug: vi.fn(),
-  info: vi.fn(),
-  warn: vi.fn(),
-  error: vi.fn(),
-  success: vi.fn(),
-}) as never
+const activeApis: Array<{ handlers: Record<string, () => void> }> = []
+
+function createPlatform(
+  log: ReturnType<typeof createMockLog>,
+  config: Record<string, unknown>,
+  api: ReturnType<typeof makeApi>,
+  transport?: ReturnType<typeof createFakeNeoTransport>['transport'],
+) {
+  activeApis.push(api as unknown as { handlers: Record<string, () => void> })
+  return new ActronAirNeoPlatform(log, config as never, api, transport)
+}
 
 beforeEach(() => {
   vi.mocked(ZoneAccessory).mockImplementation(function (this: { dispose: () => void }) {
@@ -100,29 +112,153 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  for (const api of activeApis.splice(0))
+    api.handlers.shutdown?.()
   vi.mocked(ZoneAccessory).mockReset()
-  vi.mocked(NeoMqtt).mockClear()
   vi.useRealTimers()
 })
 
+describe('isBridgedHapSupported', () => {
+  it('defaults to true on Homebridge 2.0–2.4 hosts where HAP transport flags are absent', () => {
+    expect(isBridgedHapSupported(makeApi())).toBe(true)
+  })
+
+  it('honours Homebridge 2.5+ isHapEnabled and isHapExternalsOnly flags', () => {
+    expect(isBridgedHapSupported(makeApi({ hapEnabled: true, hapExternalsOnly: false }))).toBe(true)
+    expect(isBridgedHapSupported(makeApi({ hapEnabled: false, hapExternalsOnly: false }))).toBe(false)
+    expect(isBridgedHapSupported(makeApi({ hapEnabled: true, hapExternalsOnly: true }))).toBe(false)
+    expect(isBridgedHapSupported(makeApi({ hapEnabled: false, hapExternalsOnly: true }))).toBe(false)
+  })
+})
+
 describe('actronAirNeoPlatform', () => {
+  it('logs config warnings at startup (e.g. a clamped refreshInterval)', () => {
+    const log = createMockLog()
+    createPlatform(log, { platform: 'ActronAirNeo', refreshInterval: 2 }, makeApi())
+    expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/refreshInterval/))
+  })
+
+  it('makes the debug config option real by routing log.debug to log.info', () => {
+    const log = createMockLog()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', debug: true }, makeApi())
+    log.info.mockClear()
+    p.log.debug('queued command')
+    expect(log.info).toHaveBeenCalledWith('queued command')
+  })
+
+  it('leaves Homebridge\'s own debug behaviour alone when the option is off', () => {
+    const log = createMockLog()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x' }, makeApi())
+    log.info.mockClear()
+    log.debug.mockClear()
+    p.log.debug('queued command')
+    expect(log.debug).toHaveBeenCalledWith('queued command')
+    expect(log.info).not.toHaveBeenCalled()
+  })
+
+  it('does not start when no account is linked', async () => {
+    const log = createMockLog()
+    const api = makeApi()
+    const fake = createFakeNeoTransport()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x' }, api, fake.transport)
+    await p.discoverDevices()
+    expect(fake.fetchImpl).not.toHaveBeenCalled()
+    expect(api.registerPlatformAccessories).not.toHaveBeenCalled()
+    expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/link your account/i))
+  })
+
+  describe('homebridge 2.5+ transport guards', () => {
+    it.each([
+      {
+        label: 'HAP disabled & Matter disabled',
+        hapEnabled: false,
+        hapExternalsOnly: false,
+        matterEnabled: false,
+        matterExternalsOnly: false,
+      },
+      {
+        label: 'HAP disabled & Matter externals-only',
+        hapEnabled: false,
+        hapExternalsOnly: false,
+        matterEnabled: true,
+        matterExternalsOnly: true,
+      },
+      {
+        label: 'HAP externals-only & Matter disabled',
+        hapEnabled: true,
+        hapExternalsOnly: true,
+        matterEnabled: false,
+        matterExternalsOnly: false,
+      },
+      {
+        label: 'HAP externals-only & Matter externals-only',
+        hapEnabled: true,
+        hapExternalsOnly: true,
+        matterEnabled: true,
+        matterExternalsOnly: true,
+      },
+    ])('logs once at info level and skips starting NeoSession without touching cached accessories when $label', async (opts) => {
+      vi.useFakeTimers()
+      const log = createMockLog()
+      const api = makeApi(opts)
+      const fake = createFakeNeoTransport()
+      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+
+      const cachedHap = { UUID: 'uuid-cached-hap', displayName: 'Cached HAP', context: {} } as never
+      const cachedMatter = { UUID: 'matter-uuid-matter:cached', displayName: 'Cached Matter', context: {} } as never
+      p.configureAccessory(cachedHap)
+      p.configureMatterAccessory(cachedMatter)
+      log.info.mockClear()
+
+      await p.discoverDevices()
+      await p.discoverDevices() // calling again must not duplicate the info log
+
+      expect(fake.fetchImpl).not.toHaveBeenCalled()
+      expect(fake.connectImpl).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+      expect(api.registerPlatformAccessories).not.toHaveBeenCalled()
+      expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
+      if (api.matter) {
+        expect(api.matter.registerPlatformAccessories).not.toHaveBeenCalled()
+        expect(api.matter.unregisterPlatformAccessories).not.toHaveBeenCalled()
+      }
+      expect(p.accessories).toEqual([cachedHap])
+
+      const skipLogs = log.info.mock.calls.filter(([msg]) => typeof msg === 'string' && /skipping actronair cloud session/i.test(msg))
+      expect(skipLogs).toHaveLength(1)
+    })
+
+    it('still starts NeoSession when bridged HAP is disabled but bridged Matter is enabled', async () => {
+      const log = createMockLog()
+      const api = makeApi({ hapEnabled: false, matterEnabled: true })
+      const fake = createFakeNeoTransport()
+      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+
+      await p.discoverDevices()
+
+      expect(fake.fetchImpl).toHaveBeenCalled()
+      expect(api.matter.registerPlatformAccessories).toHaveBeenCalled()
+    })
+  })
+
   it.each([
     'rediscovery',
     'failed rebuild',
     'removal',
     'shutdown',
   ])('manages zone listeners on %s', async (action) => {
+    const log = createMockLog()
     const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo' } as never, api)
+    let status = structuredClone(fixtureRestStatus)
+    const fake = createFakeNeoTransport({
+      status: () => jsonResponse(status),
+    })
+    const p = createPlatform(log, { platform: 'ActronAirNeo', refreshToken: 'rt' }, api, fake.transport)
     const updated = vi.fn()
     vi.mocked(ZoneAccessory).mockImplementation(function (this: { dispose: () => void }, platform, _accessory, index) {
       this.dispose = platform.state.onChange(() => updated(index))
     } as never)
-    let status = structuredClone(restStatus)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => status,
-    } as never)
+
     await p.discoverDevices()
     if (action === 'rediscovery') {
       await p.discoverDevices()
@@ -136,7 +272,7 @@ describe('actronAirNeoPlatform', () => {
       await p.discoverDevices()
     }
     else if (action === 'removal') {
-      status = structuredClone(restStatus)
+      status = structuredClone(fixtureRestStatus)
       status.lastKnownState.RemoteZoneInfo[0].NV_Exists = false
       await p.discoverDevices()
     }
@@ -148,250 +284,93 @@ describe('actronAirNeoPlatform', () => {
     expect(updated.mock.calls.filter(([index]) => index === 0)).toHaveLength(['rediscovery', 'failed rebuild'].includes(action)
       ? 1
       : 0)
-    api.handlers.shutdown()
   })
 
-  it.each(['systems', 'status'])('abandons discovery when shutdown occurs during %s fetch', async (stage) => {
+  it.each(['systems', 'status'] as const)('abandons discovery and accessory registration when shutdown occurs during %s fetch', async (stage) => {
     vi.useFakeTimers()
+    const log = createMockLog()
     const api = makeApi({ matterEnabled: true })
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', refreshToken: 'rt' } as never, api)
-    let release!: (value: unknown) => void
-    const pending = new Promise((resolve) => {
+    let release!: (res: Response) => void
+    const pending = new Promise<Response>((resolve) => {
       release = resolve
     })
-    const getStatus = vi.fn(async () => stage === 'status'
-      ? pending
-      : restStatus)
-    p.injectForTest({
-      getSystems: async () => stage === 'systems'
+    const fake = createFakeNeoTransport({
+      systems: () => stage === 'systems'
         ? pending
-        : systems,
-      getStatus,
-    } as never)
+        : jsonResponse(structuredClone(fixtureSystems)),
+      status: () => stage === 'status'
+        ? pending
+        : jsonResponse(structuredClone(fixtureRestStatus)),
+    })
+    const p = createPlatform(log, { platform: 'ActronAirNeo', refreshToken: 'rt' }, api, fake.transport)
+
     const discovery = p.discoverDevices()
-    await Promise.resolve()
+    await vi.advanceTimersByTimeAsync(0)
     api.handlers.shutdown()
-    release(stage === 'systems'
-      ? systems
-      : restStatus)
+    release(jsonResponse(stage === 'systems'
+      ? structuredClone(fixtureSystems)
+      : structuredClone(fixtureRestStatus)))
     await discovery
-    expect(p.commands).toBeUndefined()
-    expect(NeoMqtt).not.toHaveBeenCalled()
+
+    expect(p.serial).toBe('')
+    expect(fake.connectImpl).not.toHaveBeenCalled()
     expect(api.registerPlatformAccessories).not.toHaveBeenCalled()
     expect(api.matter.registerPlatformAccessories).not.toHaveBeenCalled()
     expect(api.matter.updatePlatformAccessories).not.toHaveBeenCalled()
     expect(api.matter.unregisterPlatformAccessories).not.toHaveBeenCalled()
     expect(vi.getTimerCount()).toBe(0)
-    if (stage === 'systems')
-      expect(getStatus).not.toHaveBeenCalled()
   })
 
   it('does not start discovery or notify Matter bindings after shutdown', async () => {
+    const log = createMockLog()
     const api = makeApi({ matterEnabled: true })
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', refreshToken: 'rt' } as never, api)
-    const getSystems = vi.fn(async () => systems)
-    p.injectForTest({
-      getSystems,
-      getStatus: async () => restStatus,
-    } as never)
+    const fake = createFakeNeoTransport()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', refreshToken: 'rt' }, api, fake.transport)
     await p.discoverDevices()
-    getSystems.mockClear()
+    fake.fetchImpl.mockClear()
     api.matter.updateAccessoryState.mockClear()
 
     api.handlers.shutdown()
     await p.discoverDevices()
-    p.state.applyDelta({ 'UserAirconSettings.isOn': !restStatus.lastKnownState.UserAirconSettings.isOn })
+    p.state.applyDelta({ 'UserAirconSettings.isOn': !fixtureRestStatus.lastKnownState.UserAirconSettings.isOn })
 
-    expect(getSystems).not.toHaveBeenCalled()
+    expect(fake.fetchImpl).not.toHaveBeenCalled()
     expect(api.matter.updateAccessoryState).not.toHaveBeenCalled()
   })
 
-  it('logs config warnings at startup (e.g. a clamped refreshInterval)', () => {
+  it('registers master, mode switches, after-hours and one accessory per existing zone', async () => {
+    const log = createMockLog()
     const api = makeApi()
-    // eslint-disable-next-line no-new
-    new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', refreshInterval: 2 } as never, api)
-    expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/refreshInterval/))
-  })
-
-  it('skips a system with no last-known state when picking the account\'s first system', async () => {
-    const { NeoNoStatusError } = await import('../src/neo/rest.js')
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    const twoSystems = {
-      _embedded: {
-        'ac-system': [
-          { serial: 'dead01' },
-          ...systems._embedded['ac-system'],
-        ],
-      },
-    }
-    const getStatus = vi.fn(async (serial: string) => {
-      if (serial === 'dead01')
-        throw new NeoNoStatusError(serial)
-      return restStatus
-    })
-    p.injectForTest({
-      getSystems: async () => twoSystems,
-      getStatus,
-    } as never)
-    await p.discoverDevices()
-    expect(p.serial).toBe(systems._embedded['ac-system'][0].serial)
-    expect(api.registerPlatformAccessories).toHaveBeenCalled()
-  })
-
-  it('does not skip past a configured deviceSerial that has no last-known state', async () => {
-    const { NeoNoStatusError } = await import('../src/neo/rest.js')
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, {
-      platform: 'ActronAirNeo',
-      name: 'x',
-      refreshToken: 'rt',
-      deviceSerial: 'dead01',
-    } as never, api)
-    const twoSystems = {
-      _embedded: {
-        'ac-system': [
-          { serial: 'dead01' },
-          ...systems._embedded['ac-system'],
-        ],
-      },
-    }
-    p.injectForTest({
-      getSystems: async () => twoSystems,
-      getStatus: vi.fn(async (serial: string) => {
-        throw new NeoNoStatusError(serial)
-      }),
-    } as never)
-    await p.discoverDevices()
-    expect(p.serial).toBe('')
-    expect(api.registerPlatformAccessories).not.toHaveBeenCalled()
-    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/dead01/))
-  })
-
-  it('does not register a brand-new accessory whose wrapper failed to build (it would publish empty)', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    vi.mocked(ZoneAccessory).mockImplementation(class {
-      constructor() {
-        throw new Error('boom')
-      }
-    } as never)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-    await p.discoverDevices()
-    const registered = api.registerPlatformAccessories.mock.calls.flatMap((call: unknown[]) => call[2] as { context: { device: { kind: string } } }[])
-    expect(registered.length).toBeGreaterThan(0)
-    expect(registered.some(a => a.context.device.kind === 'zone')).toBe(false)
-    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/Failed to initialize accessory/))
-  })
-
-  it('reports an account with no systems at all, keeping accessories', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => ({
-        _embedded: { 'ac-system': [] },
-      }),
-      getStatus: vi.fn(),
-    } as never)
-    await p.discoverDevices()
-    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/No ActronAir systems found/))
-    expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
-  })
-
-  it('surfaces the no-status explanation when every system on the account is dead', async () => {
-    const { NeoNoStatusError } = await import('../src/neo/rest.js')
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => ({
-        _embedded: {
-          'ac-system': [
-            { serial: 'dead01' },
-            { serial: 'dead02' },
-          ],
-        },
-      }),
-      getStatus: vi.fn(async (serial: string) => {
-        throw new NeoNoStatusError(serial)
-      }),
-    } as never)
-    await p.discoverDevices()
-    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/dead02 has no reported status/))
-    expect(api.registerPlatformAccessories).not.toHaveBeenCalled()
-  })
-
-  it('stops scanning systems when shutdown arrives mid-scan', async () => {
-    const { NeoNoStatusError } = await import('../src/neo/rest.js')
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    const getStatus = vi.fn(async (serial: string) => {
-      api.handlers.shutdown()
-      throw new NeoNoStatusError(serial)
-    })
-    p.injectForTest({
-      getSystems: async () => ({
-        _embedded: {
-          'ac-system': [
-            { serial: 'dead01' },
-            { serial: 'live02' },
-          ],
-        },
-      }),
-      getStatus,
-      close: vi.fn(),
-    } as never)
-    await p.discoverDevices()
-    expect(getStatus).toHaveBeenCalledTimes(1)
-    expect(p.serial).toBe('')
-  })
-
-  it('does not start when no account is linked', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x' } as never, api)
-    await p.discoverDevices()
-    expect(api.registerPlatformAccessories).not.toHaveBeenCalled()
-    expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/link your account/i))
-  })
-
-  it('registers master, mode switches and one accessory per existing zone', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
+    const fake = createFakeNeoTransport()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
 
     await p.discoverDevices()
 
-    const zoneCount = restStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
+    const zoneCount = fixtureRestStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
     expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 3 + 1 + zoneCount)
+    expect(p.capabilities?.model).toBe('NTW-1000')
   })
 
-  it('never unregisters when discovery fails', async () => {
+  it('never unregisters cached accessories when discovery fails', async () => {
+    const log = createMockLog()
     const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
+    const fake = createFakeNeoTransport({
+      systems: () => { throw new Error('cloud down') },
+    })
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
     p.configureAccessory({ UUID: 'uuid-stale', displayName: 'Old Zone', context: {} } as never)
-    p.injectForTest({
-      getSystems: async () => { throw new Error('cloud down') },
-      getStatus: async () => restStatus,
-    } as never)
 
     await p.discoverDevices()
     expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
   })
 
   it('unregisters a genuinely stale cached accessory after a successful discovery', async () => {
+    const log = createMockLog()
     const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
+    const fake = createFakeNeoTransport()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
     const stale = { UUID: 'uuid-not-in-discovery', displayName: 'Old Zone', context: {} } as never
     p.configureAccessory(stale)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
 
     await p.discoverDevices()
 
@@ -403,11 +382,71 @@ describe('actronAirNeoPlatform', () => {
     )
   })
 
-  it('fixes a stale service name but leaves a service that names itself off the accessory alone', async () => {
-    // The fan-only service is called "<accessory> Fan" on purpose (see MasterAccessory).
-    // Reconciling it to the bare display name left two identically-named tiles in the Home app.
+  it('does not register a brand-new accessory whose wrapper failed to build, while siblings still register', async () => {
+    const log = createMockLog()
     const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'ActronAir Neo', refreshToken: 'rt' } as never, api)
+    const fake = createFakeNeoTransport()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+
+    vi.mocked(ZoneAccessory).mockImplementationOnce(class {
+      constructor() {
+        throw new Error('bad characteristic range')
+      }
+    } as never)
+
+    await expect(p.discoverDevices()).resolves.toBeUndefined()
+
+    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/failed to initialize accessory/i))
+    const zoneCount = fixtureRestStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
+    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 3 + 1 + zoneCount - 1)
+  })
+
+  it('logs and skips when two discovered devices collide on the same identity', async () => {
+    const log = createMockLog()
+    const api = makeApi()
+    api.hap.uuid.generate = () => 'uuid-collision'
+    const fake = createFakeNeoTransport()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+
+    await p.discoverDevices()
+
+    expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/same identity/i))
+    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1)
+  })
+
+  it('conditionally registers outdoor temperature, turbo, and quiet mode accessories from capabilities', async () => {
+    const zoneCount = fixtureRestStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
+
+    // Valid outdoor temp + Turbo supported + Quiet disabled
+    const customStatus = structuredClone(fixtureRestStatus)
+    customStatus.lastKnownState.MasterInfo.LiveOutdoorTemp_oC = 18
+    customStatus.lastKnownState.LiveAircon.OutdoorUnit.AmbientSensErr = false
+    customStatus.lastKnownState.UserAirconSettings.TurboMode = { Supported: true, Enabled: false }
+    customStatus.lastKnownState.UserAirconSettings.QuietModeEnabled = false
+
+    const log = createMockLog()
+    const api = makeApi()
+    const fake = createFakeNeoTransport({
+      status: () => jsonResponse(customStatus),
+    })
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
+
+    await p.discoverDevices()
+
+    const registeredKinds = api.registerPlatformAccessories.mock.calls.flatMap(
+      (call: unknown[]) => (call[2] as Array<{ context: { device: { kind: string } } }>).map(a => a.context.device.kind),
+    )
+    expect(registeredKinds).toContain('outdoorTemp')
+    expect(registeredKinds).toContain('turbo')
+    expect(registeredKinds).not.toContain('quiet')
+    expect(registeredKinds).toHaveLength(1 + 2 + 1 + 1 + 1 + zoneCount)
+  })
+
+  it('fixes a stale service name while preserving Master Fan/Filter suffixes and enforcing suffix scope', async () => {
+    const log = createMockLog()
+    const api = makeApi()
+    const fake = createFakeNeoTransport()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'ActronAir Neo', refreshToken: 'rt' }, api, fake.transport)
     const makeService = (name: string) => {
       const service = {
         name,
@@ -419,20 +458,28 @@ describe('actronAirNeoPlatform', () => {
       }
       return service
     }
+
     const stale = makeService('Old Name')
     const fan = makeService('ActronAir Neo Fan')
-    // Left over from a longer previous displayName. A prefix test would exempt this one too,
-    // which is the drift the reconcile exists to fix.
+    const filter = makeService('ActronAir Neo Filter')
     const staleLonger = makeService('ActronAir Neo Upstairs')
     p.configureAccessory({
-      UUID: `uuid-${systems._embedded['ac-system'][0].serial}`,
+      UUID: `uuid-${fixtureSystems._embedded['ac-system'][0].serial}`,
       displayName: 'ActronAir Neo',
       context: {},
-      services: [stale, fan, staleLonger],
+      services: [stale, fan, filter, staleLonger],
     } as never)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
+
+    const zone0 = fixtureRestStatus.lastKnownState.RemoteZoneInfo[0]
+    const zoneStaleFan = makeService(`${zone0.NV_Title} Fan`)
+    const zoneStaleFilter = makeService(`${zone0.NV_Title} Filter`)
+    p.configureAccessory({
+      UUID: 'uuid-zone-0',
+      displayName: zone0.NV_Title,
+      context: {
+        device: { kind: 'zone', zoneIndex: 0, id: 'zone-0' },
+      },
+      services: [zoneStaleFan, zoneStaleFilter],
     } as never)
 
     await p.discoverDevices()
@@ -440,366 +487,35 @@ describe('actronAirNeoPlatform', () => {
     expect(stale.name).toBe('ActronAir Neo')
     expect(staleLonger.name).toBe('ActronAir Neo')
     expect(fan.name).toBe('ActronAir Neo Fan')
-  })
-
-  it('does not extend the filter-name exemption to accessories that own no filter service', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    const zone0 = restStatus.lastKnownState.RemoteZoneInfo[0]
-    const service = {
-      name: `${zone0.NV_Title} Filter`,
-      testCharacteristic: () => true,
-      getCharacteristic: () => ({
-        get value() { return service.name },
-      }),
-      updateCharacteristic: (_id: unknown, value: string) => { service.name = value },
-    }
-    p.configureAccessory({
-      UUID: 'uuid-zone-0',
-      displayName: zone0.NV_Title,
-      context: {
-        device: { kind: 'zone', zoneIndex: 0, id: 'zone-0' },
-      },
-      services: [service],
-    } as never)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-
-    await p.discoverDevices()
-
-    expect(service.name).toBe(zone0.NV_Title)
-  })
-
-  it('does not extend the fan-name exemption to accessories that own no fan service', async () => {
-    // A zone renamed "Study Fan" → "Study" leaves its sub-services cached as "Study Fan".
-    // Only the master accessory has a service legitimately named "<name> Fan".
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    const zone0 = restStatus.lastKnownState.RemoteZoneInfo[0]
-    const service = {
-      name: `${zone0.NV_Title} Fan`,
-      testCharacteristic: () => true,
-      getCharacteristic: () => ({
-        get value() { return service.name },
-      }),
-      updateCharacteristic: (_id: unknown, value: string) => { service.name = value },
-    }
-    p.configureAccessory({
-      UUID: 'uuid-zone-0',
-      displayName: zone0.NV_Title,
-      context: {
-        device: { kind: 'zone', zoneIndex: 0, id: 'zone-0' },
-      },
-      services: [service],
-    } as never)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-
-    await p.discoverDevices()
-
-    expect(service.name).toBe(zone0.NV_Title)
+    expect(filter.name).toBe('ActronAir Neo Filter')
+    expect(zoneStaleFan.name).toBe(zone0.NV_Title)
+    expect(zoneStaleFilter.name).toBe(zone0.NV_Title)
   })
 
   it('does not duplicate accessories on a second discovery', async () => {
+    const log = createMockLog()
     const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
+    const fake = createFakeNeoTransport()
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
 
     await p.discoverDevices()
     const firstRunCalls = api.registerPlatformAccessories.mock.calls.length
-
     await p.discoverDevices()
 
     expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(firstRunCalls)
     expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
   })
 
-  it('logs and continues when one accessory fails to construct, so the others still register', async () => {
+  it('migrates a zone accessory cached under the old index-plus-title identity and preserves UUID on rename', async () => {
+    const log = createMockLog()
     const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
+    let status = structuredClone(fixtureRestStatus)
+    const fake = createFakeNeoTransport({
+      status: () => jsonResponse(status),
+    })
+    const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
 
-    vi.mocked(ZoneAccessory).mockImplementationOnce(class {
-      constructor() {
-        throw new Error('bad characteristic range')
-      }
-    } as never)
-
-    await expect(p.discoverDevices()).resolves.toBeUndefined()
-
-    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/failed to initialize accessory/i))
-    const zoneCount = restStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
-    // The broken (new) accessory is not registered, since it would publish an empty tile, and
-    // its failure does not stop the other 1 + 3 + 1 + (zoneCount - 1) siblings from registering.
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 3 + 1 + zoneCount - 1)
-  })
-
-  it('logs and skips when two discovered devices collide on the same identity', async () => {
-    const api = makeApi()
-    api.hap.uuid.generate = () => 'uuid-collision'
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-
-    await p.discoverDevices()
-
-    expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/same identity/i))
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1)
-  })
-
-  it('does not register an outdoor temperature accessory when the reading is unusable (real fixture: sentinel + sensor error)', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-
-    await p.discoverDevices()
-
-    const zoneCount = restStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
-    // 1 master + 3 mode switches + zones, no outdoor sensor — matches the owner's real hardware.
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 3 + 1 + zoneCount)
-  })
-
-  it('registers an outdoor temperature accessory when the reading is valid', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    const validOutdoorStatus = {
-      ...restStatus,
-      lastKnownState: {
-        ...restStatus.lastKnownState,
-        MasterInfo: { ...restStatus.lastKnownState.MasterInfo, LiveOutdoorTemp_oC: 18 },
-        LiveAircon: {
-          ...restStatus.lastKnownState.LiveAircon,
-          OutdoorUnit: { ...restStatus.lastKnownState.LiveAircon.OutdoorUnit, AmbientSensErr: false },
-        },
-      },
-    }
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => validOutdoorStatus,
-    } as never)
-
-    await p.discoverDevices()
-
-    const zoneCount = restStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
-    // 1 master + 3 mode switches + 1 after-hours + 1 outdoor temp + zones.
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 3 + 1 + 1 + zoneCount)
-  })
-
-  it('does not register a turbo accessory when the unit does not report support (real fixture: Supported false)', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-
-    await p.discoverDevices()
-
-    const zoneCount = restStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
-    // 1 master + 3 mode switches + 1 after-hours + zones, no turbo — matches the owner's
-    // real hardware (UserAirconSettings.TurboMode.Supported === false).
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 3 + 1 + zoneCount)
-  })
-
-  it('registers a turbo accessory when the unit reports support', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    const turboSupportedStatus = {
-      ...restStatus,
-      lastKnownState: {
-        ...restStatus.lastKnownState,
-        UserAirconSettings: {
-          ...restStatus.lastKnownState.UserAirconSettings,
-          TurboMode: { Supported: true, Enabled: false },
-        },
-      },
-    }
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => turboSupportedStatus,
-    } as never)
-
-    await p.discoverDevices()
-
-    const zoneCount = restStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 3 + 1 + 1 + zoneCount)
-  })
-
-  it('does not register a quiet mode switch when the unit does not report QuietModeEnabled', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    const noQuietStatus = {
-      ...restStatus,
-      lastKnownState: {
-        ...restStatus.lastKnownState,
-        UserAirconSettings: { ...restStatus.lastKnownState.UserAirconSettings, QuietModeEnabled: false },
-      },
-    }
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => noQuietStatus,
-    } as never)
-
-    await p.discoverDevices()
-
-    const zoneCount = restStatus.lastKnownState.RemoteZoneInfo.filter((z: { NV_Exists?: boolean }) => z.NV_Exists).length
-    // 1 master + away + continuousFan (no quiet) + 1 after-hours + zones.
-    expect(api.registerPlatformAccessories).toHaveBeenCalledTimes(1 + 2 + 1 + zoneCount)
-  })
-
-  it('derives capabilities once after the first successful status fetch and logs the detected model', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-
-    await p.discoverDevices()
-
-    expect(p.capabilities?.model).toBe('NTW-1000')
-    expect(p.capabilities?.fanSpeeds).toEqual(['LOW', 'MED', 'HIGH'])
-    expect(log.info).toHaveBeenCalledWith(expect.stringMatching(/Detected NTW-1000/))
-  })
-
-  it('clears the poll timer on shutdown', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-    await p.discoverDevices()
-
-    const clearSpy = vi.spyOn(globalThis, 'clearTimeout')
-    api.handlers.shutdown()
-    expect(clearSpy).toHaveBeenCalled()
-    clearSpy.mockRestore()
-  })
-
-  it('polls on the configured interval, refreshing state and enabled zones', async () => {
-    vi.useFakeTimers()
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(
-      log,
-      {
-        platform: 'ActronAirNeo',
-        name: 'x',
-        refreshToken: 'rt',
-        refreshInterval: 10,
-      } as never,
-      api,
-    )
-    const getStatus = vi.fn(async () => restStatus)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus,
-    } as never)
-
-    await p.discoverDevices()
-    getStatus.mockClear()
-    const syncSpy = vi.spyOn(p.commands, 'syncEnabledZones')
-
-    await vi.advanceTimersByTimeAsync(10_000)
-
-    expect(getStatus).toHaveBeenCalledWith(systems._embedded['ac-system'][0].serial)
-    expect(syncSpy).toHaveBeenCalled()
-  })
-
-  it('retries discovery on poll() after a failed initial discovery, recovering without a restart', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    let failDiscovery = true
-    p.injectForTest({
-      getSystems: async () => {
-        if (failDiscovery)
-          throw new Error('cloud down')
-        return systems
-      },
-      getStatus: async () => restStatus,
-    } as never)
-
-    await p.discoverDevices()
-    // Failed discovery leaves serial unset and commands never constructed — poll() must not
-    // be permanently inert against this.
-    expect(p.serial).toBe('')
-    expect(api.registerPlatformAccessories).not.toHaveBeenCalled()
-
-    failDiscovery = false
-    await p.poll()
-
-    expect(p.serial).not.toBe('')
-    expect(p.commands).toBeDefined()
-    expect(api.registerPlatformAccessories).toHaveBeenCalled()
-  })
-
-  it('does not run an overlapping poll while one is still in flight', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-    await p.discoverDevices()
-
-    let releaseStatus: (() => void) | undefined
-    const slowGetStatus = vi.fn(() => new Promise((resolve) => {
-      releaseStatus = () => resolve(restStatus)
-    }))
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: slowGetStatus,
-    } as never)
-
-    const first = p.poll()
-    const second = p.poll() // must be a no-op skip, not a second overlapping request
-
-    releaseStatus!()
-    await Promise.all([first, second])
-
-    expect(slowGetStatus).toHaveBeenCalledTimes(1)
-  })
-
-  it('clears cloudConnected when a poll fails, so the accessory comms guard means something', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-    await p.discoverDevices()
-    expect(p.state.cloudConnected).toBe(true)
-
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => { throw new Error('cloud down') },
-    } as never)
-
-    await p.poll()
-
-    expect(p.state.cloudConnected).toBe(false)
-  })
-
-  it('migrates a zone accessory cached under the old index-plus-title identity to the new index-only scheme, keeping the same accessory', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-
-    const zone0 = restStatus.lastKnownState.RemoteZoneInfo[0]
+    const zone0 = fixtureRestStatus.lastKnownState.RemoteZoneInfo[0]
     const oldUuid = `uuid-zone-0-${zone0.NV_Title}`
     const cached = {
       UUID: oldUuid,
@@ -807,426 +523,44 @@ describe('actronAirNeoPlatform', () => {
       context: {
         device: { kind: 'zone', zoneIndex: 0, id: `zone-0-${zone0.NV_Title}` },
       },
+      services: [],
     }
     p.configureAccessory(cached as never)
 
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-
     await p.discoverDevices()
 
-    // Not treated as stale — the migrated accessory keeps its old UUID rather than being
-    // unregistered and replaced by a freshly generated one.
     expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
     expect(log.info).toHaveBeenCalledWith(expect.stringMatching(/migrating zone/i))
     expect(p.accessories).toContain(cached)
-  })
 
-  it('renaming a zone in the source data does not change its accessory identity', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-    await p.discoverDevices()
-    const zone0Accessory = p.accessories.find(a => (a.context.device as { kind?: string, zoneIndex?: number } | undefined)?.kind === 'zone' && (a.context.device as { zoneIndex?: number }).zoneIndex === 0)
-    expect(zone0Accessory).toBeDefined()
-    const uuidBeforeRename = zone0Accessory!.UUID
-
-    const renamed = {
-      ...restStatus,
-      lastKnownState: {
-        ...restStatus.lastKnownState,
-        RemoteZoneInfo: restStatus.lastKnownState.RemoteZoneInfo.map((z: { NV_Title?: string }, i: number) =>
-          i === 0
-            ? { ...z, NV_Title: 'Totally Renamed Zone' }
-            : z),
-      },
-    }
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => renamed,
-    } as never)
+    status = structuredClone(fixtureRestStatus)
+    status.lastKnownState.RemoteZoneInfo[0].NV_Title = 'Totally Renamed Zone'
     await p.discoverDevices()
 
-    const zone0AfterRename = p.accessories.find(a => (a.context.device as { kind?: string, zoneIndex?: number } | undefined)?.kind === 'zone' && (a.context.device as { zoneIndex?: number }).zoneIndex === 0)
-    expect(zone0AfterRename!.UUID).toBe(uuidBeforeRename)
+    expect(cached.UUID).toBe(oldUuid)
+    expect(cached.displayName).toBe('Totally Renamed Zone')
     expect(api.unregisterPlatformAccessories).not.toHaveBeenCalled()
-  })
-
-  it('connects MQTT push after a successful discovery, by default', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-      getConnectionDetails: vi.fn(),
-    } as never)
-
-    await p.discoverDevices()
-
-    expect(NeoMqtt).toHaveBeenCalledTimes(1)
-    expect(vi.mocked(NeoMqtt).mock.results[0].value.start).toHaveBeenCalled()
-  })
-
-  it('disconnects MQTT push on shutdown', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-      getConnectionDetails: vi.fn(),
-    } as never)
-    await p.discoverDevices()
-    const instance = vi.mocked(NeoMqtt).mock.results[0].value
-
-    api.handlers.shutdown()
-
-    expect(instance.stop).toHaveBeenCalled()
-  })
-
-  it('a failed discovery never starts MQTT push and leaves REST polling running', async () => {
-    vi.useFakeTimers()
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(
-      log,
-      {
-        platform: 'ActronAirNeo',
-        name: 'x',
-        refreshToken: 'rt',
-        refreshInterval: 10,
-      } as never,
-      api,
-    )
-    const getSystems = vi.fn(async () => {
-      throw new Error('cloud down')
-    })
-    p.injectForTest({
-      getSystems,
-      getStatus: async () => restStatus,
-      getConnectionDetails: vi.fn(),
-    } as never)
-
-    await p.discoverDevices()
-    expect(NeoMqtt).not.toHaveBeenCalled()
-
-    getSystems.mockClear()
-    await vi.advanceTimersByTimeAsync(10_000)
-    // The scheduled poll retried discovery — polling did not stop because push never started.
-    expect(getSystems).toHaveBeenCalled()
-  })
-
-  it('widens the poll interval to the push-healthy cadence the instant push reports healthy', async () => {
-    vi.useFakeTimers()
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(
-      log,
-      {
-        platform: 'ActronAirNeo',
-        name: 'x',
-        refreshToken: 'rt',
-        refreshInterval: 10,
-      } as never,
-      api,
-    )
-    const getStatus = vi.fn(async () => restStatus)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus,
-      getConnectionDetails: vi.fn(),
-    } as never)
-
-    await p.discoverDevices()
-    const instance = vi.mocked(NeoMqtt).mock.results[0].value as { healthy: boolean, opts: { onHealthChange: (h: boolean) => void } }
-    getStatus.mockClear()
-
-    instance.healthy = true
-    instance.opts.onHealthChange(true)
-
-    // Push reports healthy — the configured 10s interval must no longer drive polling.
-    await vi.advanceTimersByTimeAsync(40_000)
-    expect(getStatus).not.toHaveBeenCalled()
-
-    // Only the 5-minute safety-net cadence fires while push stays healthy.
-    await vi.advanceTimersByTimeAsync(5 * 60 * 1000 - 40_000)
-    expect(getStatus).toHaveBeenCalled()
-  })
-
-  it('narrows the poll interval back immediately the instant push reports stale/down, without waiting out the wide interval', async () => {
-    vi.useFakeTimers()
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(
-      log,
-      {
-        platform: 'ActronAirNeo',
-        name: 'x',
-        refreshToken: 'rt',
-        refreshInterval: 10,
-      } as never,
-      api,
-    )
-    const getStatus = vi.fn(async () => restStatus)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus,
-      getConnectionDetails: vi.fn(),
-    } as never)
-
-    await p.discoverDevices()
-    const instance = vi.mocked(NeoMqtt).mock.results[0].value as { healthy: boolean, opts: { onHealthChange: (h: boolean) => void } }
-    instance.healthy = true
-    instance.opts.onHealthChange(true) // widen to the 5-minute safety-net cadence
-
-    getStatus.mockClear()
-    instance.healthy = false
-    instance.opts.onHealthChange(false) // push just went stale/down — narrow back now, not in 5 minutes
-
-    await vi.advanceTimersByTimeAsync(10_000)
-    expect(getStatus).toHaveBeenCalled()
-  })
-
-  it('does not resurrect the poll timer if shutdown fires while a poll is already in flight', async () => {
-    vi.useFakeTimers()
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(
-      log,
-      {
-        platform: 'ActronAirNeo',
-        name: 'x',
-        refreshToken: 'rt',
-        refreshInterval: 10,
-      } as never,
-      api,
-    )
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-      getConnectionDetails: vi.fn(),
-    } as never)
-    await p.discoverDevices()
-
-    let releaseStatus: (() => void) | undefined
-    const slowGetStatus = vi.fn(() => new Promise((resolve) => {
-      releaseStatus = () => resolve(restStatus)
-    }))
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: slowGetStatus,
-      getConnectionDetails: vi.fn(),
-    } as never)
-
-    await vi.advanceTimersByTimeAsync(10_000) // fires the scheduled poll; it's now in flight, blocked on releaseStatus
-    expect(slowGetStatus).toHaveBeenCalledTimes(1)
-
-    api.handlers.shutdown() // shutdown while that poll is still in flight
-    releaseStatus!()
-    await vi.advanceTimersByTimeAsync(0) // let poll()'s .finally(() => this.startPolling()) run
-
-    slowGetStatus.mockClear()
-    await vi.advanceTimersByTimeAsync(35_000)
-    // startPolling() must have refused to reschedule after shutdown — no further polls.
-    expect(slowGetStatus).not.toHaveBeenCalled()
-  })
-  it('reconciles CommandQueue.enabledZones from a push update, not only from a poll', async () => {
-    // With push healthy the poll widens to 5 minutes, so a zone the user disabled in the
-    // ActronAir app would stay "on" in the queue's local array for that whole window — and
-    // the next HomeKit zone toggle, which always sends the complete array, would silently
-    // turn it back on.
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(
-      log,
-      { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never,
-      api,
-    )
-    const sendCommand = vi.fn(async () => ({ type: 'ack' }))
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-      sendCommand,
-    } as never)
-    await p.discoverDevices()
-
-    // Zone 0 disabled elsewhere; only MQTT sees it (no poll runs in between).
-    const pushed = restStatus.lastKnownState.UserAirconSettings.EnabledZones.map((on: boolean, i: number) => i === 0
-      ? false
-      : on)
-    p.state.applyDelta({ 'UserAirconSettings.EnabledZones': pushed })
-
-    await p.commands.run(NeoCommand.ZONE_ENABLE, { zoneIndex: 1 })
-
-    const expected = [...pushed]
-    expected[1] = true
-    expect(sendCommand).toHaveBeenCalledWith(
-      systems._embedded['ac-system'][0].serial,
-      {
-        command: { 'UserAirconSettings.EnabledZones': expected, 'type': 'set-settings' },
-      },
-    )
-  })
-
-  it('logs a revoked account link from the poll loop at error, not debug', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-    await p.discoverDevices()
-
-    log.error.mockClear()
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => { throw new NeoAuthRevokedError('invalid_grant') },
-    } as never)
-    await p.poll()
-
-    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/link your account again/i))
-  })
-
-  it('logs the revoked account link once, not once per poll', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-    await p.discoverDevices()
-
-    log.error.mockClear()
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => { throw new NeoAuthRevokedError('invalid_grant') },
-    } as never)
-
-    await p.poll()
-    await p.poll()
-    await p.poll()
-
-    // The message is actionable exactly once; repeating it every 60s until the user re-links
-    // is noise, not information.
-    expect(log.error).toHaveBeenCalledTimes(1)
-  })
-
-  it('clears the failure counters once a poll recovers, so the next blip is quiet again', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    let fail = false
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => {
-        if (fail)
-          throw new Error('cloud down')
-        return restStatus
-      },
-    } as never)
-    await p.discoverDevices()
-
-    fail = true
-    await p.poll()
-    await p.poll()
-    await p.poll() // now past the warn threshold
-
-    fail = false
-    await p.poll() // recovered
-
-    log.warn.mockClear()
-    fail = true
-    await p.poll() // a fresh single blip must be quiet again
-
-    expect(log.warn).not.toHaveBeenCalled()
-  })
-
-  it('warns once repeated polls keep failing, instead of staying silent at debug forever', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-    } as never)
-    await p.discoverDevices()
-
-    log.warn.mockClear()
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => { throw new Error('cloud down') },
-    } as never)
-
-    await p.poll()
-    expect(log.warn).not.toHaveBeenCalled() // a single blip stays quiet
-
-    await p.poll()
-    await p.poll()
-    expect(log.warn).toHaveBeenCalledWith(expect.stringMatching(/cloud down/))
-  })
-
-  it('cancels debounced commands on shutdown rather than leaving them pending', async () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(
-      log,
-      { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never,
-      api,
-    )
-    p.injectForTest({
-      getSystems: async () => systems,
-      getStatus: async () => restStatus,
-      sendCommand: vi.fn(),
-    } as never)
-    await p.discoverDevices()
-
-    const pending = p.commands.run(NeoCommand.ON)
-    api.handlers.shutdown()
-
-    await expect(pending).rejects.toThrow(/cancelled/i)
-  })
-  it('makes the debug config option real by routing log.debug to log.info', () => {
-    // Homebridge gates log.debug on its own -D flag, so without this the documented option
-    // produced byte-identical output. The wrapped logger is what every collaborator gets.
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', debug: true } as never, api)
-
-    log.info.mockClear()
-    p.log.debug('queued command')
-
-    expect(log.info).toHaveBeenCalledWith('queued command')
-  })
-
-  it('leaves Homebridge\'s own debug behaviour alone when the option is off', () => {
-    const api = makeApi()
-    const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x' } as never, api)
-
-    log.info.mockClear()
-    log.debug.mockClear()
-    p.log.debug('queued command')
-
-    expect(log.debug).toHaveBeenCalledWith('queued command')
-    expect(log.info).not.toHaveBeenCalled()
   })
 
   describe('matter integration', () => {
     it('detects disabled Matter when not available on bridge', () => {
+      const log = createMockLog()
       const api = makeApi({ matterEnabled: false })
-      log.info.mockClear()
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x' } as never, api)
+      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x' }, api)
       expect(p.isMatterSupported).toBe(false)
       expect(log.info).toHaveBeenCalledWith('Matter support: disabled')
     })
 
     it('skips bridged Matter orchestration when Homebridge reports externals-only without unregistering cached accessories', async () => {
+      const log = createMockLog()
       const api = makeApi({ matterEnabled: true, matterExternalsOnly: true })
-      log.info.mockClear()
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
+      const fake = createFakeNeoTransport()
+      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
       expect(p.isMatterSupported).toBe(false)
       expect(log.info).toHaveBeenCalledWith('Matter support: disabled')
 
       const cached = { UUID: 'matter-uuid-matter:stale-device', displayName: 'Cached Zone', context: {} } as never
       p.configureMatterAccessory(cached)
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
 
       await p.discoverDevices()
 
@@ -1237,9 +571,10 @@ describe('actronAirNeoPlatform', () => {
     })
 
     it('delegates discovery, cache restoration, and stale removal through MatterBridge when enabled', async () => {
+      const log = createMockLog()
       const api = makeApi({ matterEnabled: true })
-      log.info.mockClear()
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
+      const fake = createFakeNeoTransport()
+      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
       expect(p.isMatterSupported).toBe(true)
       expect(log.info).toHaveBeenCalledWith('Matter support: enabled')
 
@@ -1247,11 +582,6 @@ describe('actronAirNeoPlatform', () => {
       const stale = { UUID: 'matter-uuid-matter:stale-device', displayName: 'Removed Zone', context: {} } as never
       p.configureMatterAccessory(cachedMaster)
       p.configureMatterAccessory(stale)
-
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
 
       await p.discoverDevices()
 
@@ -1271,14 +601,11 @@ describe('actronAirNeoPlatform', () => {
     })
 
     it('isolates Matter failures so HAP accessories still register', async () => {
+      const log = createMockLog()
       const api = makeApi({ matterEnabled: true })
       api.matter.registerPlatformAccessories.mockRejectedValue(new Error('Matter daemon crashed'))
-
-      const p = new ActronAirNeoPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' } as never, api)
-      p.injectForTest({
-        getSystems: async () => systems,
-        getStatus: async () => restStatus,
-      } as never)
+      const fake = createFakeNeoTransport()
+      const p = createPlatform(log, { platform: 'ActronAirNeo', name: 'x', refreshToken: 'rt' }, api, fake.transport)
 
       await p.discoverDevices()
 
@@ -1289,9 +616,6 @@ describe('actronAirNeoPlatform', () => {
 })
 
 describe('sanitizeAccessoryName', () => {
-  // HAP warns that a name not starting and ending with a letter or number "may prevent the
-  // accessory from being added in the Home App or cause unresponsiveness". Zone names are
-  // whatever the user typed in the ActronAir app, where a trailing space is invisible.
   it('trims edge characters HAP rejects', () => {
     expect(sanitizeAccessoryName('Office 1 ', 'Zone 3')).toBe('Office 1')
     expect(sanitizeAccessoryName('  Master Bedroom  ', 'Zone 1')).toBe('Master Bedroom')

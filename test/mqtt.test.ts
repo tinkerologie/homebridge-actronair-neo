@@ -1075,4 +1075,36 @@ describe('neoMqtt', () => {
     expect(state.get('UserAirconSettings.Mode')).toBe('HEAT')
     mqtt.stop()
   })
+
+  it('ignores a late REST resync response that resolves after stop()', async () => {
+    let resolveStatus!: (value: typeof restStatus) => void
+    const rest = buildRest(() => new Promise((resolve) => {
+      resolveStatus = resolve
+    }))
+    const state = new NeoState()
+    state.setCloudConnected(false)
+    const onCloudConnected = vi.fn()
+    const { impl, clients } = makeConnectImpl()
+    const mqtt = new NeoMqtt({
+      rest: rest as never,
+      auth: buildAuth() as never,
+      state,
+      serial: SERIAL,
+      log,
+      connectImpl: impl as never,
+      onCloudConnected,
+    })
+
+    await mqtt.start()
+    clients[0].emit('connect')
+    expect(rest.getStatus).toHaveBeenCalledTimes(1)
+
+    mqtt.stop()
+    resolveStatus(restStatus)
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(state.ready).toBe(false)
+    expect(state.cloudConnected).toBe(false)
+    expect(onCloudConnected).not.toHaveBeenCalled()
+  })
 })

@@ -11,6 +11,9 @@ import type {
 import type { DisposableAccessory } from './accessories/disposable.js'
 import type { NeoConfig } from './config.js'
 import type { NeoCapabilities } from './neo/capabilities.js'
+import type { NeoHvacController } from './neo/controller.js'
+import type { NeoDiscoveryResult, NeoSessionTransport } from './neo/session.js'
+import type { NeoState } from './neo/state.js'
 import { AfterHoursAccessory } from './accessories/afterHours.js'
 import { MASTER_SERVICE_NAME_SUFFIXES, MasterAccessory } from './accessories/master.js'
 import { ModeSwitchAccessory } from './accessories/modeSwitch.js'
@@ -18,19 +21,17 @@ import { OutdoorTempAccessory } from './accessories/outdoorTemp.js'
 import { ZoneAccessory } from './accessories/zone.js'
 import { parseConfig } from './config.js'
 import { MatterBridge } from './matter/bridge.js'
-import { NeoAuth, NeoAuthRevokedError } from './neo/auth.js'
-import { deriveCapabilities } from './neo/capabilities.js'
-import { CommandQueue } from './neo/commands.js'
-import { NeoHvacController } from './neo/controller.js'
-import { NeoMqtt } from './neo/mqtt.js'
-import { NeoNoStatusError, NeoRest } from './neo/rest.js'
-import { NeoState } from './neo/state.js'
+import { NeoSession } from './neo/session.js'
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js'
 
-const BASE_URL = 'https://nimbus.actronair.com.au'
-
-/** REST poll cadence used once push updates are healthy — polling never stops, just slows down. */
-const PUSH_HEALTHY_POLL_MS = 5 * 60 * 1000
+/**
+ * Returns true when this Homebridge instance can host bridged HAP platform accessories.
+ * Honours Homebridge 2.5+ `isHapEnabled()` and `isHapExternalsOnly()` while remaining
+ * compatible with Homebridge 2.0–2.4 hosts where those methods are absent.
+ */
+export function isBridgedHapSupported(api: API): boolean {
+  return api.isHapEnabled?.() !== false && !api.isHapExternalsOnly?.()
+}
 
 /**
  * HAP requires an accessory name to start and end with a letter or number, and warns that a
@@ -45,15 +46,12 @@ export function sanitizeAccessoryName(name: string, fallback: string): string {
   return trimmed || fallback
 }
 
-/** Consecutive failed polls before the failure is raised from debug to a visible warning. */
-const POLL_FAILURE_WARN_AFTER = 3
-
 /**
  * Homebridge gates `log.debug` on its own global `-D` flag, so the plugin's `debug` config
  * option would otherwise do nothing at all. Routing debug through `info` when it's set is
  * what makes the option real — without touching Homebridge's own behaviour when it isn't.
- * Every collaborator (NeoRest, NeoAuth, NeoMqtt, CommandQueue, the accessories) is handed
- * this same wrapped logger, or the option would only half-work.
+ * Every collaborator (NeoSession, NeoRest, NeoAuth, NeoMqtt, CommandQueue, accessories) is
+ * handed this same wrapped logger, or the option would only half-work.
  */
 function withDebugLogging(log: Logging): Logging {
   return new Proxy(log, {
@@ -84,39 +82,23 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
   public readonly Service: typeof Service
   public readonly Characteristic: typeof Characteristic
   public readonly accessories: PlatformAccessory[] = []
+  public readonly isHapSupported: boolean
   public readonly isMatterSupported: boolean
-  public readonly state = new NeoState()
+  public readonly state: NeoState
+  public readonly controller: NeoHvacController
   public readonly cfg: NeoConfig
+
+  private readonly session: NeoSession
   private readonly matterBridge: MatterBridge
-
-  public serial = ''
-  public commands!: CommandQueue
-  public controller!: NeoHvacController
-  /** Derived once per successful status fetch — see discoverDevices()/poll(). */
-  public capabilities?: NeoCapabilities
-  private rest!: NeoRest
-  private auth?: NeoAuth
-  private mqtt?: NeoMqtt
-  private pollTimer?: NodeJS.Timeout
-  /**
-   * Guards against an overlapping poll (retries/timeouts can make one run longer than
-   * the poll interval) wasting requests against the cloud's ~20/min rate limit.
-   */
-  private polling = false
-  /**
-   * Set once by the `shutdown` handler. Without this, a poll already in flight when
-   * shutdown fires still runs its `.finally(() => this.startPolling())` and resurrects the
-   * timer right after `clearTimeout` cleared it.
-   */
-  private shuttingDown = false
   private readonly hapBindings = new Map<string, DisposableAccessory>()
-  private readonly unsubscribeState: () => void
-  /** Consecutive poll failures — see the catch in poll(). */
-  private pollFailures = 0
-  /** The re-link message is actionable exactly once, not once every poll until they act. */
-  private revokedLogged = false
+  private skippedSessionLogged = false
 
-  constructor(log: Logging, config: PlatformConfig, public readonly api: API) {
+  constructor(
+    log: Logging,
+    config: PlatformConfig,
+    public readonly api: API,
+    transport?: NeoSessionTransport,
+  ) {
     this.Service = api.hap.Service
     this.Characteristic = api.hap.Characteristic
     this.cfg = parseConfig(config)
@@ -126,29 +108,19 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
     for (const warning of this.cfg.warnings)
       this.log.warn(warning)
 
+    this.isHapSupported = isBridgedHapSupported(api)
+    this.session = new NeoSession({
+      cfg: this.cfg,
+      log: this.log,
+      transport,
+      onDiscovered: discovery => this.handleDiscovered(discovery),
+    })
+    this.state = this.session.state
+    this.controller = this.session.controller
+
     this.matterBridge = new MatterBridge(this)
     this.isMatterSupported = this.matterBridge.isSupported
     this.log.info(`Matter support: ${this.isMatterSupported ? 'enabled' : 'disabled'}`)
-
-    if (this.cfg.refreshToken) {
-      this.auth = new NeoAuth({
-        baseUrl: BASE_URL,
-        clientId: this.cfg.clientId,
-        refreshToken: this.cfg.refreshToken,
-        log: this.log,
-      })
-      this.rest = new NeoRest({ baseUrl: BASE_URL, auth: this.auth, log: this.log })
-    }
-
-    // Keep CommandQueue's local EnabledZones array in step with whatever transport last
-    // updated state. Reconciling only from poll() left a window of up to PUSH_HEALTHY_POLL_MS
-    // where a zone changed in the ActronAir app was still "on" in the queue — and the next
-    // HomeKit zone toggle, which always sends the whole array, would silently revert it.
-    // syncEnabledZones() keeps its own guard against clobbering a still-pending toggle.
-    this.unsubscribeState = this.state.onChange((changed) => {
-      if (changed.has('*') || [...changed].some(path => path.startsWith('UserAirconSettings.EnabledZones')))
-        this.commands?.syncEnabledZones(this.state.get<boolean[]>('UserAirconSettings.EnabledZones') ?? [])
-    })
 
     this.api.on('didFinishLaunching', () => {
       this.discoverDevices().catch((error: unknown) => {
@@ -156,13 +128,7 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
       })
     })
     this.api.on('shutdown', () => {
-      this.shuttingDown = true
-      clearTimeout(this.pollTimer)
-      this.mqtt?.stop()
-      // Aborts in-flight requests and retry waits (a 429 may ask for up to 60s).
-      this.rest?.close?.()
-      this.commands?.cancelPending()
-      this.unsubscribeState()
+      this.session.close()
       for (const binding of this.hapBindings.values())
         binding.dispose()
       this.hapBindings.clear()
@@ -170,9 +136,12 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
     })
   }
 
-  /** Test seam — lets tests supply a stub REST client. */
-  injectForTest(rest: NeoRest): void {
-    this.rest = rest
+  get serial(): string {
+    return this.session.serial
+  }
+
+  get capabilities(): NeoCapabilities | undefined {
+    return this.session.capabilities
   }
 
   configureAccessory(accessory: PlatformAccessory): void {
@@ -185,146 +154,76 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
   }
 
   async discoverDevices(): Promise<void> {
-    if (this.shuttingDown)
+    if (this.session.isClosed)
       return
-    if (!this.rest) {
-      this.log.warn(
-        'ActronAir account is not linked — open the plugin settings and link your account to start the plugin.',
-      )
-      return
-    }
-
-    let discovered: Discovered[]
-    try {
-      const systems = await this.rest.getSystems()
-      if (this.shuttingDown)
-        return
-      const list = systems._embedded['ac-system']
-      // With a configured serial, that system or nothing. Without one, the first system that
-      // actually reports state: an account can keep a replaced controller linked, whose status
-      // is permanently null, and blindly taking list[0] would then fail discovery forever.
-      const candidates = this.cfg.deviceSerial
-        ? list.filter(s => s.serial === this.cfg.deviceSerial)
-        : list
-      if (!candidates.length) {
-        throw new Error(this.cfg.deviceSerial
-          ? `No system matching serial ${this.cfg.deviceSerial}`
-          : 'No ActronAir systems found on this account')
+    if (!this.isHapSupported && !this.isMatterSupported) {
+      if (!this.skippedSessionLogged) {
+        this.skippedSessionLogged = true
+        this.log.info('Both bridged HAP and bridged Matter are disabled or externals-only — skipping ActronAir cloud session.')
       }
-
-      let found: { serial: string, status: Awaited<ReturnType<NeoRest['getStatus']>> } | undefined
-      let lastNoStatus: NeoNoStatusError | undefined
-      for (const candidate of candidates) {
-        try {
-          found = { serial: candidate.serial, status: await this.rest.getStatus(candidate.serial) }
-          break
-        }
-        catch (error) {
-          if (!(error instanceof NeoNoStatusError) || this.cfg.deviceSerial)
-            throw error
-          this.log.debug(`Skipping system ${candidate.serial}: ${error.message}`)
-          lastNoStatus = error
-        }
-        // Checked per candidate so a shutdown mid-scan stops further requests.
-        if (this.shuttingDown)
-          return
-      }
-      if (this.shuttingDown)
-        return
-      if (!found)
-        throw lastNoStatus ?? new Error('No ActronAir system reported status')
-      this.serial = found.serial
-      const status = found.status
-      this.state.setCloudConnected(status.isOnline)
-      this.state.replace(status.lastKnownState)
-
-      this.capabilities = deriveCapabilities(this.state)
-      this.log.info(
-        `Detected ${this.capabilities.model}`
-        + ` (indoor: ${this.capabilities.indoorModel ?? 'unknown'}, outdoor: ${this.capabilities.outdoorFamily ?? 'unknown'}`
-        + `${this.capabilities.capacityKw
-          ? `, ${this.capabilities.capacityKw}kW`
-          : ''}).`
-          + ` Modes: ${Object.entries(this.capabilities.modes).filter(([, on]) => on).map(([mode]) => mode).join(', ')}.`
-          + ` Fan speeds: ${this.capabilities.fanSpeeds.join(', ')}.`
-          + ` Turbo: ${this.capabilities.supportsTurbo}, VFT: ${this.capabilities.supportsVft},`
-          + ` quiet mode: ${this.capabilities.quietModeAvailable}, outdoor temp: ${this.capabilities.outdoorTempUsable}.`,
-      )
-
-      this.commands = new CommandQueue({
-        rest: this.rest,
-        serial: this.serial,
-        log: this.log,
-      })
-      this.controller = new NeoHvacController({
-        state: this.state,
-        commands: this.commands,
-      })
-      this.commands.syncEnabledZones(status.lastKnownState.UserAirconSettings.EnabledZones)
-      this.startPush()
-
-      discovered = [
-        // Sanitised like a zone name: `name` is free text in config.json, and it now seeds the
-        // fan service's ConfiguredName as well as its own — HAP validates both.
-        {
-          id: this.serial,
-          displayName: sanitizeAccessoryName(this.cfg.name, 'ActronAir Neo'),
-          kind: 'master',
-        },
-        { id: 'neo-away-mode', displayName: 'Away Mode', kind: 'away' },
-        // Only registered when the unit reports QuietModeEnabled — see NeoCapabilities.
-        ...(this.capabilities.quietModeAvailable
-          ? [
-              { id: 'neo-quiet-mode', displayName: 'Quiet Mode', kind: 'quiet' as const },
-            ]
-          : []),
-        { id: 'neo-continuous-fan-mode', displayName: 'Continuous Mode', kind: 'continuousFan' },
-        { id: 'neo-after-hours-mode', displayName: 'After Hours', kind: 'afterHours' },
-        // Only registered when the reading is usable — see NeoCapabilities.outdoorTempUsable.
-        // A sentinel (3000), sensor error, or implausible value would otherwise permanently
-        // stick an invalid CurrentTemperature accessory in HomeKit.
-        ...(this.capabilities.outdoorTempUsable
-          ? [
-              { id: 'neo-outdoor-temp', displayName: 'Outdoor Temperature', kind: 'outdoorTemp' as const },
-            ]
-          : []),
-        // Only registered when the unit reports TurboMode.Supported — exposing a control
-        // the hardware can't honour would give a switch that silently does nothing.
-        ...(this.capabilities.supportsTurbo
-          ? [
-              { id: 'neo-turbo-mode', displayName: 'Turbo Mode', kind: 'turbo' as const },
-            ]
-          : []),
-        ...status.lastKnownState.RemoteZoneInfo
-          .map((zone, zoneIndex) => ({ zone, zoneIndex }))
-          .filter(({ zone }) => zone.NV_Exists && zone.NV_Title)
-          .map(({ zone, zoneIndex }) => ({
-            // Index-only, deliberately not including NV_Title: RemoteZoneInfo is a fixed-size
-            // array keyed by physical zone slot, and the name is user-editable in the ActronAir
-            // app — folding it into the identity meant a rename orphaned the HomeKit accessory
-            // (lost room placement, scenes, automations). See syncAccessories() for migration
-            // of accessories cached under the old `zone-${index}-${title}` scheme.
-            id: `zone-${zoneIndex}`,
-            displayName: sanitizeAccessoryName(zone.NV_Title as string, `Zone ${zoneIndex + 1}`),
-            kind: 'zone' as const,
-            zoneIndex,
-          })),
-      ]
-    }
-    catch (error) {
-      // CRITICAL: a failed discovery must never remove cached accessories, or a cloud
-      // outage would wipe the user's HomeKit rooms and automations.
-      this.log.error(`Device discovery failed: ${(error as Error).message}`)
-      this.log.error('Keeping existing accessories. The plugin will retry on the next poll.')
-      this.startPolling()
       return
     }
+    await this.session.discover()
+  }
 
-    // Accessory construction (Tasks 8-10) touches real HAP characteristics and can throw.
+  private async handleDiscovered(discovery: NeoDiscoveryResult): Promise<void> {
+    if (this.session.isClosed)
+      return
+
+    const { serial, status, capabilities } = discovery
+    const discovered: Discovered[] = [
+      // Sanitised like a zone name: `name` is free text in config.json, and it now seeds the
+      // fan service's ConfiguredName as well as its own — HAP validates both.
+      {
+        id: serial,
+        displayName: sanitizeAccessoryName(this.cfg.name, 'ActronAir Neo'),
+        kind: 'master',
+      },
+      { id: 'neo-away-mode', displayName: 'Away Mode', kind: 'away' },
+      // Only registered when the unit reports QuietModeEnabled — see NeoCapabilities.
+      ...(capabilities.quietModeAvailable
+        ? [
+            { id: 'neo-quiet-mode', displayName: 'Quiet Mode', kind: 'quiet' as const },
+          ]
+        : []),
+      { id: 'neo-continuous-fan-mode', displayName: 'Continuous Mode', kind: 'continuousFan' },
+      { id: 'neo-after-hours-mode', displayName: 'After Hours', kind: 'afterHours' },
+      // Only registered when the reading is usable — see NeoCapabilities.outdoorTempUsable.
+      // A sentinel (3000), sensor error, or implausible value would otherwise permanently
+      // stick an invalid CurrentTemperature accessory in HomeKit.
+      ...(capabilities.outdoorTempUsable
+        ? [
+            { id: 'neo-outdoor-temp', displayName: 'Outdoor Temperature', kind: 'outdoorTemp' as const },
+          ]
+        : []),
+      // Only registered when the unit reports TurboMode.Supported — exposing a control
+      // the hardware can't honour would give a switch that silently does nothing.
+      ...(capabilities.supportsTurbo
+        ? [
+            { id: 'neo-turbo-mode', displayName: 'Turbo Mode', kind: 'turbo' as const },
+          ]
+        : []),
+      ...status.lastKnownState.RemoteZoneInfo
+        .map((zone, zoneIndex) => ({ zone, zoneIndex }))
+        .filter(({ zone }) => zone.NV_Exists && zone.NV_Title)
+        .map(({ zone, zoneIndex }) => ({
+          // Index-only, deliberately not including NV_Title: RemoteZoneInfo is a fixed-size
+          // array keyed by physical zone slot, and the name is user-editable in the ActronAir
+          // app — folding it into the identity meant a rename orphaned the HomeKit accessory
+          // (lost room placement, scenes, automations). See syncAccessories() for migration
+          // of accessories cached under the old `zone-${index}-${title}` scheme.
+          id: `zone-${zoneIndex}`,
+          displayName: sanitizeAccessoryName(zone.NV_Title as string, `Zone ${zoneIndex + 1}`),
+          kind: 'zone' as const,
+          zoneIndex,
+        })),
+    ]
+
+    // Accessory construction touches real HAP characteristics and can throw.
     // That must never propagate out of discovery — it runs in its own protected region so
     // a bad accessory logs and is skipped rather than crashing the platform.
     try {
-      if (this.shuttingDown)
+      if (this.session.isClosed)
         return
       this.syncAccessories(discovered)
     }
@@ -332,7 +231,7 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
       this.log.error(`Accessory sync failed: ${(error as Error).message}`)
     }
 
-    if (this.matterBridge.isSupported && !this.shuttingDown) {
+    if (this.matterBridge.isSupported && !this.session.isClosed) {
       try {
         await this.matterBridge.sync(discovered)
       }
@@ -340,7 +239,6 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
         this.log.error(`Matter accessory sync failed: ${(error as Error).message}`)
       }
     }
-    this.startPolling()
   }
 
   private syncAccessories(discovered: Discovered[]): void {
@@ -482,107 +380,6 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
         return new AfterHoursAccessory(this, accessory)
       case 'turbo':
         return new ModeSwitchAccessory(this, accessory, 'turbo')
-    }
-  }
-
-  /**
-   * Connects the MQTT push transport once per platform lifetime — always on, matching the
-   * reference HA integration (there is no opt-out). Never blocks startup and
-   * never throws — every failure inside NeoMqtt (discovery, TLS, auth, a bad payload) is
-   * caught, logged and retried with backoff; polling keeps running unaffected either way.
-   */
-  private startPush(): void {
-    if (this.shuttingDown || this.mqtt || !this.auth)
-      return
-    this.mqtt = new NeoMqtt({
-      rest: this.rest,
-      auth: this.auth,
-      state: this.state,
-      serial: this.serial,
-      log: this.log,
-      // Re-time the poll loop the instant push's health flips, rather than waiting for the
-      // next scheduled tick to notice — see startPolling().
-      onHealthChange: () => this.startPolling(),
-    })
-    this.mqtt.start().catch((error: unknown) => {
-      this.log.debug(`MQTT push failed to start, continuing on REST polling: ${(error as Error).message}`)
-    })
-  }
-
-  /**
-   * Single poll loop for the whole platform — accessories no longer own timers. Self-
-   * reschedules on a setTimeout (rather than a fixed setInterval) so the interval can widen
-   * once push updates are healthy and narrow again the moment they go stale or down (driven
-   * by NeoMqtt's onHealthChange callback, not just the end of each poll).
-   *
-   * Note the zone-wipe safeguard NeoMqtt applies to push/resync updates is deliberately NOT
-   * applied to the plain `state.replace()` below — see the comment on NeoMqtt.applyReplace()
-   * for why leaving this path unguarded is what keeps the safeguard itself from being able to
-   * wedge state forever, at the cost of a window of at most one poll interval.
-   */
-  private startPolling(): void {
-    if (this.shuttingDown)
-      return
-    clearTimeout(this.pollTimer)
-    const interval = this.mqtt?.healthy ? PUSH_HEALTHY_POLL_MS : this.cfg.refreshIntervalMs
-    this.pollTimer = setTimeout(() => {
-      void this.poll().finally(() => this.startPolling())
-    }, interval)
-  }
-
-  private clearFailureCounters(): void {
-    this.pollFailures = 0
-    this.revokedLogged = false
-  }
-
-  async poll(): Promise<void> {
-    if (!this.rest || this.polling)
-      return
-    this.polling = true
-    try {
-      // A failed initial discovery (e.g. cloud down at Homebridge boot) leaves serial/commands
-      // unset. Retry discovery here instead of silently doing nothing forever — otherwise the
-      // plugin never recovers without a restart.
-      if (!this.serial || !this.commands) {
-        await this.discoverDevices()
-        // discoverDevices() swallows its own failures, so only a genuine recovery clears the
-        // counters — otherwise the next single blip would warn straight away.
-        if (this.serial && this.commands)
-          this.clearFailureCounters()
-        return
-      }
-      const status = await this.rest.getStatus(this.serial)
-      this.state.setCloudConnected(status.isOnline)
-      this.state.replace(status.lastKnownState)
-      this.commands.syncEnabledZones(status.lastKnownState.UserAirconSettings.EnabledZones)
-      this.clearFailureCounters()
-    }
-    catch (error) {
-      // A failed poll means we no longer know the cloud is reachable — leaving cloudConnected
-      // true would let checkHvacComms() wave a write through against a connection that's
-      // actually down. Clear it so the guard means something; it's set true again as soon as
-      // a poll (or a fresh discovery) succeeds.
-      this.state.setCloudConnected(false)
-      this.pollFailures++
-      const message = (error as Error).message
-      // A revoked grant is terminal and user-actionable, and repeated failures mean the
-      // cloud connection is genuinely broken — neither may stay invisible at debug (which is
-      // off unless Homebridge itself runs with -D). A single blip still stays quiet.
-      if (error instanceof NeoAuthRevokedError) {
-        if (!this.revokedLogged) {
-          this.log.error(message)
-          this.revokedLogged = true
-        }
-      }
-      else if (this.pollFailures >= POLL_FAILURE_WARN_AFTER) {
-        this.log.warn(`Status refresh has failed ${this.pollFailures} times in a row, serving cached state: ${message}`)
-      }
-      else {
-        this.log.debug(`Status refresh failed, serving cached state: ${message}`)
-      }
-    }
-    finally {
-      this.polling = false
     }
   }
 }
