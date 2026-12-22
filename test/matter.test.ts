@@ -1,45 +1,32 @@
 import type { CommandQueue } from '../src/neo/commands.js'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
-import { buildMatterAccessory } from '../src/matter/mapping.js'
+import { MatterBridge } from '../src/matter/bridge.js'
 import { buildMasterMatterAccessory } from '../src/matter/master.js'
 import { buildOutdoorTempMatterAccessory } from '../src/matter/sensors.js'
 import { buildSwitchMatterAccessory } from '../src/matter/switches.js'
-import { changedLimits } from '../src/matter/thermostat.js'
+import { changedLimits, thermostatLimits } from '../src/matter/thermostat.js'
+import { runMatterControl, toMatterControlError } from '../src/matter/types.js'
 import { buildAfterHoursMatterAccessory } from '../src/matter/valve.js'
 import { buildZoneMatterAccessory } from '../src/matter/zone.js'
+import { NeoControlError, NeoHvacController } from '../src/neo/controller.js'
 import { NeoState } from '../src/neo/state.js'
 import { CommandResult, NeoCommand } from '../src/neo/types.js'
 
+import { createFakeMatterHostApi } from './helpers/fakeMatter.js'
+
 const restStatus = JSON.parse(readFileSync('test/fixtures/rest-status.json', 'utf8'))
 
-function makePlatform(cfgOverrides: Record<string, unknown> = {}) {
+function makePlatform(cfgOverrides: Record<string, unknown> = {}, options: { withMatterStatus?: boolean, withClusterMetadata?: boolean } = {}) {
   const state = new NeoState()
   state.setCloudConnected(true)
   state.replace(JSON.parse(JSON.stringify(restStatus.lastKnownState)))
 
-  const updateAccessoryState = vi.fn().mockResolvedValue(undefined)
-  const registerPlatformAccessories = vi.fn().mockResolvedValue(undefined)
-  const unregisterPlatformAccessories = vi.fn().mockResolvedValue(undefined)
-  const updatePlatformAccessories = vi.fn().mockResolvedValue(undefined)
-
-  const matterApi = {
-    uuid: {
-      generate: vi.fn((s: string) => `matter-uuid-${s}`),
-    },
-    deviceTypes: {
-      Thermostat: { name: 'Thermostat' },
-      Fan: { name: 'Fan' },
-      HumiditySensor: { name: 'HumiditySensor' },
-      TemperatureSensor: { name: 'TemperatureSensor' },
-      OnOffSwitch: { name: 'OnOffSwitch' },
-      WaterValve: { name: 'WaterValve' },
-    },
-    updateAccessoryState,
-    registerPlatformAccessories,
-    unregisterPlatformAccessories,
-    updatePlatformAccessories,
-  }
+  const { api, matterApi } = createFakeMatterHostApi({
+    externalsOnly: false,
+    withStatus: options.withMatterStatus ?? false,
+    withClusterMetadata: options.withClusterMetadata ?? true,
+  })
 
   const log = Object.assign(vi.fn(), {
     debug: vi.fn(),
@@ -52,23 +39,14 @@ function makePlatform(cfgOverrides: Record<string, unknown> = {}) {
     run: vi.fn().mockResolvedValue(CommandResult.SUCCESS),
     syncEnabledZones: vi.fn(),
   } as unknown as CommandQueue
+  const controller = new NeoHvacController({ state, commands })
 
   const platform = {
-    api: {
-      matter: matterApi,
-      hap: {
-        Service: {},
-        Characteristic: {},
-        uuid: {
-          generate: (s: string) => `uuid-${s}`,
-        },
-      },
-      isMatterAvailable: () => true,
-      isMatterEnabled: () => true,
-    },
+    api,
     log,
     state,
     commands,
+    controller,
     serial: 'NEO123456',
     capabilities: {
       model: 'ActronAir Neo Test Model',
@@ -91,7 +69,7 @@ function makePlatform(cfgOverrides: Record<string, unknown> = {}) {
     },
   }
 
-  return { platform: platform as never, matterApi, commands: commands as unknown as { run: ReturnType<typeof vi.fn> } }
+  return { platform: platform as never, matterApi: matterApi!, commands: commands as unknown as { run: ReturnType<typeof vi.fn> } }
 }
 
 describe('matter layer', () => {
@@ -380,6 +358,129 @@ describe('matter layer', () => {
       )
     })
 
+    it('switch mode reflects EnabledZones directly even when Master is off, while thermostat mode reports Off', () => {
+      // Fixture: Master isOn === false, EnabledZones[0] === true, EnabledZones[1] === false
+      const { platform: switchPlatform, matterApi: switchMatter } = makePlatform({ zonesAsHeaterCoolers: false })
+      const { accessory: swZone0, binding: swBinding0 } = buildZoneMatterAccessory(switchPlatform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      const { accessory: swZone1 } = buildZoneMatterAccessory(switchPlatform, {
+        id: 'zone-1',
+        displayName: 'Zone B',
+        kind: 'zone',
+        zoneIndex: 1,
+      })
+
+      expect(swZone0.clusters?.onOff?.onOff).toBe(true)
+      expect(swZone1.clusters?.onOff?.onOff).toBe(false)
+
+      // EnabledZones delta while Master remains off updates switch state accurately
+      ;(switchPlatform as { state: NeoState }).state.applyDelta({
+        'UserAirconSettings.EnabledZones': [
+          false,
+          true,
+          false,
+          false,
+          true,
+          false,
+          false,
+          false,
+        ],
+      })
+      switchMatter.updateAccessoryState.mockClear()
+      swBinding0.update(new Set(['UserAirconSettings.EnabledZones']))
+      expect(switchMatter.updateAccessoryState).toHaveBeenCalledWith(
+        swBinding0.uuid,
+        'onOff',
+        { onOff: false },
+      )
+
+      // Thermostat mode still reports Off (0) when Master is off even though EnabledZones[0] is true
+      const { platform: thermoPlatform } = makePlatform({ zonesAsHeaterCoolers: true })
+      const { accessory: thermoZone0 } = buildZoneMatterAccessory(thermoPlatform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      expect(thermoZone0.clusters?.thermostat?.systemMode).toBe(0)
+    })
+
+    it('never falls back to unconsumed ZonePosition when EnabledZones omits a zone', () => {
+      // Fixture RemoteZoneInfo[0] has raw ZonePosition: 20
+      const { platform: switchPlatform } = makePlatform({ zonesAsHeaterCoolers: false })
+      ;(switchPlatform as { state: NeoState }).state.applyDelta({
+        'UserAirconSettings.isOn': true,
+        'UserAirconSettings.EnabledZones': [],
+      })
+      const { accessory: swZone } = buildZoneMatterAccessory(switchPlatform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      expect(swZone.clusters?.onOff?.onOff).toBe(false)
+
+      const { platform: thermoPlatform } = makePlatform({ zonesAsHeaterCoolers: true })
+      ;(thermoPlatform as { state: NeoState }).state.applyDelta({
+        'UserAirconSettings.isOn': true,
+        'UserAirconSettings.EnabledZones': [],
+      })
+      const { accessory: thermoZone } = buildZoneMatterAccessory(thermoPlatform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      expect(thermoZone.clusters?.thermostat?.systemMode).toBe(0)
+    })
+
+    it('resolves live NV_Limits at setpoint write time while continuing to clamp cluster updates to registered limits', async () => {
+      const { platform, commands, matterApi } = makePlatform({ zonesAsHeaterCoolers: true })
+      const state = (platform as { state: NeoState }).state
+      state.applyDelta({ 'UserAirconSettings.ZoneTemperatureSetpointVariance_oC': 0 })
+
+      // Built with fixture NV_Limits: 16..30 (registered limits: 1600..3000)
+      const { accessory, binding } = buildZoneMatterAccessory(platform, {
+        id: 'zone-0',
+        displayName: 'Zone A',
+        kind: 'zone',
+        zoneIndex: 0,
+      })
+      const handlers = accessory.handlers!.thermostat!
+
+      // Narrow NV_Limits live after build -> write clamps to live 27 / 18
+      state.applyDelta({
+        'NV_Limits.UserSetpoint_oC.setCool_Max': 27,
+        'NV_Limits.UserSetpoint_oC.setHeat_Min': 18,
+      })
+      await handlers.occupiedCoolingSetpointChange!({ occupiedCoolingSetpoint: 2900 })
+      expect(commands.run).toHaveBeenCalledWith(NeoCommand.ZONE_COOL_SET_POINT, { coolTemp: 27, zoneIndex: 0 })
+
+      await handlers.occupiedHeatingSetpointChange!({ occupiedHeatingSetpoint: 1700 })
+      expect(commands.run).toHaveBeenCalledWith(NeoCommand.ZONE_HEAT_SET_POINT, { heatTemp: 18, zoneIndex: 0 })
+
+      // Widen NV_Limits live after build -> write honours live 31, while cluster push still clamps to registered 3000
+      state.applyDelta({
+        'NV_Limits.UserSetpoint_oC.setCool_Max': 31,
+        'RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC': 31,
+      })
+      commands.run.mockClear()
+      await handlers.occupiedCoolingSetpointChange!({ occupiedCoolingSetpoint: 3100 })
+      expect(commands.run).toHaveBeenCalledWith(NeoCommand.ZONE_COOL_SET_POINT, { coolTemp: 31, zoneIndex: 0 })
+
+      matterApi.updateAccessoryState.mockClear()
+      binding.update(new Set(['RemoteZoneInfo[0].TemperatureSetpoint_Cool_oC']))
+      expect(matterApi.updateAccessoryState).toHaveBeenCalledWith(
+        binding.uuid,
+        'thermostat',
+        { occupiedCoolingSetpoint: 3000 },
+      )
+    })
+
     it('truncates switch-mode zone part names to the Matter string limit', () => {
       const { platform } = makePlatform({ zonesAsHeaterCoolers: false })
       const { accessory } = buildZoneMatterAccessory(platform, {
@@ -392,6 +493,25 @@ describe('matter layer', () => {
       expect(accessory.parts).toBeDefined()
       for (const part of accessory.parts!) {
         expect(part.displayName.length).toBeLessThanOrEqual(32)
+      }
+    })
+
+    it('does not push redundant updates to zone 0 when a different zone toggles in EnabledZones', () => {
+      for (const zonesAsHeaterCoolers of [true, false]) {
+        const { platform, matterApi } = makePlatform({ zonesAsHeaterCoolers })
+        const { binding } = buildZoneMatterAccessory(platform, {
+          id: 'zone-0',
+          displayName: 'Zone A',
+          kind: 'zone',
+          zoneIndex: 0,
+        })
+
+        matterApi.updateAccessoryState.mockClear()
+        binding.update(new Set(['UserAirconSettings.EnabledZones[1]']))
+        expect(matterApi.updateAccessoryState).not.toHaveBeenCalled()
+
+        binding.update(new Set(['UserAirconSettings.EnabledZones[0]']))
+        expect(matterApi.updateAccessoryState).toHaveBeenCalledTimes(1)
       }
     })
   })
@@ -531,37 +651,6 @@ describe('matter layer', () => {
           currentState: expect.any(Number),
           targetState: expect.any(Number),
         }),
-      )
-    })
-  })
-
-  describe('mapping dispatcher', () => {
-    it('dispatches every discovered device kind', () => {
-      const { platform } = makePlatform()
-      const kinds = [
-        { id: 'master', displayName: 'AC', kind: 'master' as const },
-        {
-          id: 'zone-0',
-          displayName: 'Zone 1',
-          kind: 'zone' as const,
-          zoneIndex: 0,
-        },
-        { id: 'away', displayName: 'Away', kind: 'away' as const },
-        { id: 'quiet', displayName: 'Quiet', kind: 'quiet' as const },
-        { id: 'cont', displayName: 'Cont', kind: 'continuousFan' as const },
-        { id: 'turbo', displayName: 'Turbo', kind: 'turbo' as const },
-        { id: 'outdoor', displayName: 'Outdoor', kind: 'outdoorTemp' as const },
-        { id: 'after', displayName: 'After Hours', kind: 'afterHours' as const },
-      ]
-
-      for (const dev of kinds) {
-        const result = buildMatterAccessory(platform, dev)
-        expect(result.accessory).toBeDefined()
-        expect(result.binding).toBeDefined()
-      }
-
-      expect(() => buildMatterAccessory(platform, { id: 'unknown', displayName: 'Unknown', kind: 'invalid' as never })).toThrow(
-        'Unsupported Matter device kind: invalid',
       )
     })
   })
@@ -734,50 +823,6 @@ describe('matter layer', () => {
         expect(calls.filter(call => call[1] === 'powerSource')).toEqual([])
     })
 
-    it('a restored zone keeps the clusters its cached endpoint has: no powerSource the cache never had', () => {
-      // Homebridge reuses a restored endpoint whenever device type, parts and features match; a
-      // powerSource cluster added since is never created, so every battery update would fail.
-      const { platform, matterApi } = makePlatform({ zonesAsHeaterCoolers: true })
-      const zoneIndex = [0, 1, 2, 3, 4, 5, 6, 7].find(zi => buildZoneMatterAccessory(platform, zone(zi)).accessory.clusters!.powerSource !== undefined)!
-      const uuid = `matter-uuid-matter:zone-${zoneIndex}`
-      ;(platform as unknown as { matterAccessories: Map<string, unknown> }).matterAccessories = new Map([
-        [
-          uuid,
-          {
-            UUID: uuid,
-            displayName: 'Cached',
-            clusters: { thermostat: {} },
-          },
-        ],
-      ])
-      const { accessory, binding } = buildZoneMatterAccessory(platform, zone(zoneIndex))
-      expect(accessory.clusters!.powerSource).toBeUndefined()
-      matterApi.updateAccessoryState.mockClear()
-      binding.update(new Set(['*']))
-      expect(matterApi.updateAccessoryState.mock.calls.filter(call => call[1] === 'powerSource')).toEqual([])
-    })
-
-    it('a restored zone whose cache has a powerSource cluster keeps reporting its battery', () => {
-      const { platform, matterApi } = makePlatform({ zonesAsHeaterCoolers: true })
-      const zoneIndex = [0, 1, 2, 3, 4, 5, 6, 7].find(zi => buildZoneMatterAccessory(platform, zone(zi)).accessory.clusters!.powerSource !== undefined)!
-      const uuid = `matter-uuid-matter:zone-${zoneIndex}`
-      ;(platform as unknown as { matterAccessories: Map<string, unknown> }).matterAccessories = new Map([
-        [
-          uuid,
-          {
-            UUID: uuid,
-            displayName: 'Cached',
-            clusters: { thermostat: {}, powerSource: {} },
-          },
-        ],
-      ])
-      const { accessory, binding } = buildZoneMatterAccessory(platform, zone(zoneIndex))
-      expect(accessory.clusters!.powerSource).toBeDefined()
-      matterApi.updateAccessoryState.mockClear()
-      binding.update(new Set(['*']))
-      expect(matterApi.updateAccessoryState.mock.calls.filter(call => call[1] === 'powerSource').length).toBe(1)
-    })
-
     it('does not update a zone powerSource cluster registered without a battery', () => {
       const { platform, matterApi } = makePlatform({ zonesAsHeaterCoolers: true })
       const zoneIndex = [0, 1, 2, 3, 4, 5, 6, 7].find(zi => buildZoneMatterAccessory(platform, zone(zi)).accessory.clusters!.powerSource !== undefined)!
@@ -875,5 +920,631 @@ describe('restored Matter thermostat limits (one transactional write)', () => {
     binding.update(new Set(['*']))
     for (const call of matterApi.updateAccessoryState.mock.calls)
       expect(Object.keys(call[2] as object).some(k => k.endsWith('SetpointLimit'))).toBe(false)
+  })
+})
+
+describe('matter protocol status error translation (Homebridge 2.5+ and 2.0-2.4 fallback)', () => {
+  it('maps NeoControlError reasons to api.matter.status protocol error classes on Homebridge 2.5+', async () => {
+    const { platform, matterApi, commands } = makePlatform({}, { withMatterStatus: true })
+    const status = (matterApi as unknown as {
+      status: {
+        Failure: new (msg: string) => Error
+        Timeout: new (msg: string) => Error
+        InvalidInState: new (msg: string) => Error
+        InvalidAction: new (msg: string) => Error
+      }
+    }).status
+
+    const { accessory: masterAcc } = buildMasterMatterAccessory(platform, {
+      id: 'NEO123456',
+      displayName: 'Air Conditioner',
+      kind: 'master',
+    })
+    const { accessory: switchAcc } = buildSwitchMatterAccessory(platform, {
+      id: 'neo-away-mode',
+      displayName: 'Away Mode',
+      kind: 'away',
+    }, 'away')
+    const { accessory: valveAcc } = buildAfterHoursMatterAccessory(platform, {
+      id: 'neo-after-hours-mode',
+      displayName: 'After Hours',
+      kind: 'afterHours',
+    })
+    const { accessory: zoneThermoAcc } = buildZoneMatterAccessory(platform, {
+      id: 'zone-0',
+      displayName: 'Zone A',
+      kind: 'zone',
+      zoneIndex: 0,
+    })
+    const { platform: switchPlatform } = makePlatform({ zonesAsHeaterCoolers: false }, { withMatterStatus: true })
+    const { accessory: zoneSwitchAcc } = buildZoneMatterAccessory(switchPlatform, {
+      id: 'zone-0',
+      displayName: 'Zone A',
+      kind: 'zone',
+      zoneIndex: 0,
+    })
+
+    // invalid-state -> status.InvalidInState (turning fan off while in COOL mode)
+    const fanHandlers = masterAcc.parts!.find(p => p.id === 'fan')!.handlers!.fanControl!
+    await expect(fanHandlers.fanModeChange!({ fanMode: 0 })).rejects.toBeInstanceOf(status.InvalidInState)
+
+    // offline -> status.Failure (including zone thermostat and zone switch)
+    ;(platform as { state: NeoState }).state.setCloudConnected(false)
+    ;(switchPlatform as { state: NeoState }).state.setCloudConnected(false)
+    await expect(switchAcc.handlers!.onOff!.on!()).rejects.toBeInstanceOf(status.Failure)
+    await expect(valveAcc.handlers!.valveConfigurationAndControl!.close!()).rejects.toBeInstanceOf(status.Failure)
+    await expect(zoneThermoAcc.handlers!.thermostat!.systemModeChange!({ systemMode: 3 })).rejects.toBeInstanceOf(status.Failure)
+    await expect(zoneThermoAcc.handlers!.thermostat!.occupiedCoolingSetpointChange!({ occupiedCoolingSetpoint: 2400 })).rejects.toBeInstanceOf(status.Failure)
+    await expect(zoneSwitchAcc.handlers!.onOff!.on!()).rejects.toMatchObject({ code: 'Failure' })
+
+    // rejected (FAILURE) -> status.Failure
+    ;(platform as { state: NeoState }).state.setCloudConnected(true)
+    commands.run.mockResolvedValueOnce(CommandResult.FAILURE)
+    await expect(switchAcc.handlers!.onOff!.off!()).rejects.toBeInstanceOf(status.Failure)
+    commands.run.mockResolvedValueOnce(CommandResult.FAILURE)
+    await expect(zoneThermoAcc.handlers!.thermostat!.occupiedHeatingSetpointChange!({ occupiedHeatingSetpoint: 2100 })).rejects.toBeInstanceOf(status.Failure)
+
+    // timeout & invalid-value -> status.Timeout & status.InvalidAction
+    expect(toMatterControlError(platform, new NeoControlError('timeout', 'timed out'))).toBeInstanceOf(status.Timeout)
+    expect(toMatterControlError(platform, new NeoControlError('invalid-value', 'bad input'))).toBeInstanceOf(status.InvalidAction)
+  })
+
+  it('falls back safely to plain Error when api.matter.status is unavailable (Homebridge 2.0-2.4)', async () => {
+    const { platform } = makePlatform({}, { withMatterStatus: false })
+    const { accessory: switchAcc } = buildSwitchMatterAccessory(platform, {
+      id: 'neo-away-mode',
+      displayName: 'Away Mode',
+      kind: 'away',
+    }, 'away')
+    ;(platform as { state: NeoState }).state.setCloudConnected(false)
+
+    await expect(switchAcc.handlers!.onOff!.on!()).rejects.toThrow('ActronAir Master Controller is offline')
+    expect(toMatterControlError(platform, new NeoControlError('timeout', 'timed out'))).toBeInstanceOf(Error)
+    expect(toMatterControlError(platform, new NeoControlError('invalid-state', 'bad state'))).toBeInstanceOf(Error)
+    expect(toMatterControlError(platform, new NeoControlError('invalid-value', 'bad value'))).toBeInstanceOf(Error)
+
+    const unexpected = new TypeError('unexpected bug')
+    await expect(runMatterControl(platform, async () => {
+      throw unexpected
+    })).rejects.toBe(unexpected)
+  })
+})
+
+describe('matter bridge', () => {
+  function makeHost(
+    cfgOverrides: Record<string, unknown> = {},
+    apiOptions: Parameters<typeof createFakeMatterHostApi>[0] = {},
+  ) {
+    const state = new NeoState()
+    state.setCloudConnected(true)
+    state.replace(JSON.parse(JSON.stringify(restStatus.lastKnownState)))
+
+    const { api, matterApi, spies } = createFakeMatterHostApi(apiOptions)
+    const log = Object.assign(vi.fn(), {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    })
+    const commands = {
+      run: vi.fn().mockResolvedValue(CommandResult.SUCCESS),
+      syncEnabledZones: vi.fn(),
+    } as unknown as CommandQueue
+    const controller = new NeoHvacController({ state, commands })
+
+    const host = {
+      api: api as never,
+      log: log as never,
+      state,
+      cfg: {
+        name: 'Test AC',
+        zonesAsHeaterCoolers: true,
+        ...cfgOverrides,
+      } as never,
+      serial: 'NEO123456',
+      controller,
+      capabilities: {
+        model: 'ActronAir Neo Test Model',
+        modes: {
+          auto: true,
+          heat: true,
+          cool: true,
+          fan: true,
+        },
+        fanSpeeds: ['LOW', 'MED', 'HIGH', 'AUTO'],
+        supportsTurbo: true,
+        supportsVft: false,
+        quietModeAvailable: true,
+        outdoorTempUsable: true,
+      } as never,
+    }
+
+    return {
+      host,
+      api,
+      matterApi,
+      spies,
+      log,
+      state,
+    }
+  }
+
+  const allDiscovered = [
+    { id: 'NEO123456', displayName: 'Air Conditioner', kind: 'master' as const },
+    {
+      id: 'zone-0',
+      displayName: 'Zone 0',
+      kind: 'zone' as const,
+      zoneIndex: 0,
+    },
+    { id: 'neo-away-mode', displayName: 'Away Mode', kind: 'away' as const },
+    { id: 'neo-quiet-mode', displayName: 'Quiet Mode', kind: 'quiet' as const },
+    { id: 'neo-continuous-fan-mode', displayName: 'Continuous Mode', kind: 'continuousFan' as const },
+    { id: 'neo-turbo-mode', displayName: 'Turbo Mode', kind: 'turbo' as const },
+    { id: 'neo-outdoor-temp', displayName: 'Outdoor Temperature', kind: 'outdoorTemp' as const },
+    { id: 'neo-after-hours-mode', displayName: 'After Hours', kind: 'afterHours' as const },
+  ]
+
+  it.each([
+    [
+      'unavailable',
+      { available: false, enabled: true, externalsOnly: false },
+    ],
+    [
+      'disabled',
+      { available: true, enabled: false, externalsOnly: false },
+    ],
+    [
+      'externals-only',
+      { available: true, enabled: true, externalsOnly: true },
+    ],
+    [
+      'missing api.matter',
+      {
+        available: true,
+        enabled: true,
+        externalsOnly: false,
+        withMatterObject: false,
+      },
+    ],
+  ])('skips bridged Matter orchestration cleanly when %s without touching cached accessories', async (_label, apiOptions) => {
+    const { host, spies } = makeHost({}, apiOptions)
+    const bridge = new MatterBridge(host)
+    expect(bridge.isSupported).toBe(false)
+
+    bridge.configureAccessory({ UUID: 'matter-uuid-matter:stale', displayName: 'Cached Zone', context: {} } as never)
+    await bridge.sync(allDiscovered)
+
+    expect(spies.registerPlatformAccessories).not.toHaveBeenCalled()
+    expect(spies.updatePlatformAccessories).not.toHaveBeenCalled()
+    expect(spies.unregisterPlatformAccessories).not.toHaveBeenCalled()
+    expect(spies.updateAccessoryState).not.toHaveBeenCalled()
+    bridge.dispose()
+  })
+
+  it('registers every discovered device kind and reserves UUIDs so a build failure never unregisters a cached accessory', async () => {
+    const { host, spies, log } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+    expect(bridge.isSupported).toBe(true)
+
+    const cachedBroken = { UUID: 'matter-uuid-matter:broken-dev', displayName: 'Broken', context: {} } as never
+    bridge.configureAccessory(cachedBroken)
+
+    await bridge.sync([
+      ...allDiscovered,
+      { id: 'broken-dev', displayName: 'Broken', kind: 'invalid' as never },
+    ])
+
+    expect(log.error).toHaveBeenCalledWith(expect.stringMatching(/Failed to build Matter accessory for "Broken"/))
+    expect(spies.registerPlatformAccessories).toHaveBeenCalledTimes(1)
+    const registered = spies.registerPlatformAccessories.mock.calls[0][2] as { UUID: string }[]
+    expect(registered).toHaveLength(allDiscovered.length)
+    expect(spies.unregisterPlatformAccessories).not.toHaveBeenCalled()
+    bridge.dispose()
+  })
+
+  it('re-registers cached accessories once per session, immediately pushes live state, and updates on later syncs', async () => {
+    const { host, spies } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+
+    const masterUuid = 'matter-uuid-matter:NEO123456'
+    bridge.configureAccessory({
+      UUID: masterUuid,
+      displayName: 'Old Name',
+      context: {},
+    } as never)
+
+    await bridge.sync([allDiscovered[0]])
+
+    const registered = spies.registerPlatformAccessories.mock.calls.flatMap(call => call[2] as { UUID: string }[])
+    expect(registered.map(a => a.UUID)).toContain(masterUuid)
+    expect(spies.updatePlatformAccessories).not.toHaveBeenCalled()
+    expect(spies.updateAccessoryState.mock.calls.some(call => call[0] === masterUuid)).toBe(true)
+
+    // Subsequent sync in the same session updates metadata and pushes live state rather than re-registering.
+    spies.registerPlatformAccessories.mockClear()
+    spies.updateAccessoryState.mockClear()
+    await bridge.sync([allDiscovered[0]])
+
+    expect(spies.registerPlatformAccessories).not.toHaveBeenCalled()
+    expect(spies.updatePlatformAccessories).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ UUID: masterUuid, displayName: 'Air Conditioner' }),
+      ]),
+    )
+    expect(spies.updateAccessoryState.mock.calls.some(call => call[0] === masterUuid)).toBe(true)
+    bridge.dispose()
+  })
+
+  it('restores a cached thermostat from stale limits in one atomic write carrying limits and setpoints', async () => {
+    const cachedLimits = {
+      absMinHeatSetpointLimit: 700,
+      absMaxHeatSetpointLimit: 2600,
+      minHeatSetpointLimit: 1000,
+      maxHeatSetpointLimit: 2600,
+      absMinCoolSetpointLimit: 2000,
+      absMaxCoolSetpointLimit: 3200,
+      minCoolSetpointLimit: 2000,
+      maxCoolSetpointLimit: 3200,
+    }
+    const { host, spies } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+    const masterUuid = 'matter-uuid-matter:NEO123456'
+    bridge.configureAccessory({
+      UUID: masterUuid,
+      displayName: 'Old',
+      context: {},
+      clusters: {
+        thermostat: { ...cachedLimits },
+      },
+    } as never)
+
+    await bridge.sync([allDiscovered[0]])
+
+    const writes = spies.updateAccessoryState.mock.calls
+      .filter(call => call[0] === masterUuid && call[1] === 'thermostat')
+      .map(call => call[2] as Record<string, number>)
+    const limitWrites = writes.filter(w => Object.keys(w).some(k => k.endsWith('SetpointLimit')))
+    expect(limitWrites).toHaveLength(1)
+
+    const endpoint: Record<string, number> = {
+      ...cachedLimits,
+      ...limitWrites[0],
+    }
+    for (const scope of ['Heat', 'Cool']) {
+      expect(endpoint[`absMin${scope}SetpointLimit`]).toBeLessThanOrEqual(endpoint[`min${scope}SetpointLimit`])
+      expect(endpoint[`min${scope}SetpointLimit`]).toBeLessThanOrEqual(endpoint[`max${scope}SetpointLimit`])
+      expect(endpoint[`max${scope}SetpointLimit`]).toBeLessThanOrEqual(endpoint[`absMax${scope}SetpointLimit`])
+      const setpoint = endpoint[`occupied${scope}ingSetpoint`]
+      expect(setpoint).toBeGreaterThanOrEqual(endpoint[`min${scope}SetpointLimit`])
+      expect(setpoint).toBeLessThanOrEqual(endpoint[`max${scope}SetpointLimit`])
+    }
+    expect(endpoint).toMatchObject({
+      minHeatSetpointLimit: 1600,
+      maxHeatSetpointLimit: 3000,
+      minCoolSetpointLimit: 1600,
+      maxCoolSetpointLimit: 3000,
+    })
+    expect(limitWrites[0]).toHaveProperty('occupiedHeatingSetpoint')
+    expect(limitWrites[0]).toHaveProperty('occupiedCoolingSetpoint')
+    bridge.dispose()
+  })
+
+  it('omits thermostat limits on restore when cached limits already match, and updates them when NV_Limits change', async () => {
+    const { host, spies, state } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+    const masterUuid = 'matter-uuid-matter:NEO123456'
+    const current = thermostatLimits({ min: 16, max: 30 }, { min: 16, max: 30 }).attributes
+    bridge.configureAccessory({
+      UUID: masterUuid,
+      displayName: 'Old',
+      context: {},
+      clusters: {
+        thermostat: { ...current },
+      },
+    } as never)
+
+    await bridge.sync([allDiscovered[0]])
+
+    const restoreLimitWrites = spies.updateAccessoryState.mock.calls
+      .filter(call => call[0] === masterUuid && Object.keys(call[2] as object).some(k => k.endsWith('SetpointLimit')))
+    expect(restoreLimitWrites).toHaveLength(0)
+
+    // Device reports a narrower NV_Limits range before a subsequent sync in the same session.
+    state.applyDelta({
+      'NV_Limits.UserSetpoint_oC.setHeat_Max': 28,
+      'NV_Limits.UserSetpoint_oC.setCool_Min': 18,
+    })
+    spies.updateAccessoryState.mockClear()
+    await bridge.sync([allDiscovered[0]])
+
+    expect(spies.updatePlatformAccessories).toHaveBeenCalled()
+    const updatedLimitWrite = spies.updateAccessoryState.mock.calls
+      .find(call => call[0] === masterUuid && 'maxHeatSetpointLimit' in (call[2] as object))
+    expect(updatedLimitWrite?.[2]).toMatchObject({
+      maxHeatSetpointLimit: 2800,
+      minCoolSetpointLimit: 1800,
+      occupiedHeatingSetpoint: expect.any(Number),
+      occupiedCoolingSetpoint: expect.any(Number),
+    })
+    bridge.dispose()
+  })
+
+  it('follows the cached endpoint powerSource cluster composition for wireless zones', async () => {
+    const wirelessZoneIndex = [0, 1, 2, 3, 4, 5, 6, 7].find((zi) => {
+      const { host } = makeHost({ zonesAsHeaterCoolers: true })
+      return buildZoneMatterAccessory(host, {
+        id: `zone-${zi}`,
+        displayName: `Zone ${zi}`,
+        kind: 'zone',
+        zoneIndex: zi,
+      }).accessory.clusters!.powerSource !== undefined
+    })!
+    const zoneDevice = {
+      id: `zone-${wirelessZoneIndex}`,
+      displayName: `Zone ${wirelessZoneIndex}`,
+      kind: 'zone' as const,
+      zoneIndex: wirelessZoneIndex,
+    }
+    const zoneUuid = `matter-uuid-matter:zone-${wirelessZoneIndex}`
+
+    // Cached WITHOUT powerSource -> never adds or updates powerSource (late wireless battery safe).
+    const withoutCache = makeHost({ zonesAsHeaterCoolers: true }, { externalsOnly: false })
+    const bridgeWithout = new MatterBridge(withoutCache.host)
+    bridgeWithout.configureAccessory({
+      UUID: zoneUuid,
+      displayName: 'Cached Without Battery',
+      clusters: { thermostat: {} },
+    } as never)
+    await bridgeWithout.sync([zoneDevice])
+
+    const regWithout = withoutCache.spies.registerPlatformAccessories.mock.calls[0][2][0] as { clusters?: Record<string, unknown> }
+    expect(regWithout.clusters?.powerSource).toBeUndefined()
+    expect(withoutCache.spies.updateAccessoryState.mock.calls.filter(call => call[1] === 'powerSource')).toEqual([])
+    bridgeWithout.dispose()
+
+    // Cached WITH powerSource -> preserves powerSource and pushes battery updates.
+    const withCache = makeHost({ zonesAsHeaterCoolers: true }, { externalsOnly: false })
+    const bridgeWith = new MatterBridge(withCache.host)
+    bridgeWith.configureAccessory({
+      UUID: zoneUuid,
+      displayName: 'Cached With Battery',
+      clusters: { thermostat: {}, powerSource: {} },
+    } as never)
+    await bridgeWith.sync([zoneDevice])
+
+    const regWith = withCache.spies.registerPlatformAccessories.mock.calls[0][2][0] as { clusters?: Record<string, unknown> }
+    expect(regWith.clusters?.powerSource).toBeDefined()
+    expect(withCache.spies.updateAccessoryState.mock.calls.filter(call => call[1] === 'powerSource')).toHaveLength(1)
+    bridgeWith.dispose()
+  })
+
+  it('keeps stale tracking when unregisterPlatformAccessories rejects and removes it after retry succeeds', async () => {
+    const { host, spies, log } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+    const stale = { UUID: 'matter-uuid-matter:stale-zone', displayName: 'Removed Zone', context: {} } as never
+    bridge.configureAccessory(stale)
+
+    spies.unregisterPlatformAccessories.mockRejectedValueOnce(new Error('offline'))
+    await bridge.sync([allDiscovered[0]])
+    expect(log.error).toHaveBeenCalledWith('Failed to unregister stale Matter accessories: offline')
+    expect(spies.unregisterPlatformAccessories).toHaveBeenCalledTimes(1)
+
+    // Retry succeeds -> tracking removed so a third sync does not call unregister again.
+    await bridge.sync([allDiscovered[0]])
+    expect(spies.unregisterPlatformAccessories).toHaveBeenCalledTimes(2)
+    expect(spies.unregisterPlatformAccessories).toHaveBeenLastCalledWith(
+      'homebridge-actronair-neo',
+      'ActronAirNeo',
+      [stale],
+    )
+
+    await bridge.sync([allDiscovered[0]])
+    expect(spies.unregisterPlatformAccessories).toHaveBeenCalledTimes(2)
+    bridge.dispose()
+  })
+
+  it('discards bindings when registerPlatformAccessories rejects and recovers on the next sync', async () => {
+    const { host, spies, state, log } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+
+    spies.registerPlatformAccessories.mockRejectedValueOnce(new Error('daemon down'))
+    await bridge.sync([allDiscovered[0]])
+    expect(log.error).toHaveBeenCalledWith('Failed to register Matter accessories: daemon down')
+
+    // Discarded binding must not push updates on subsequent state changes.
+    spies.updateAccessoryState.mockClear()
+    state.applyDelta({ 'UserAirconSettings.isOn': true })
+    expect(spies.updateAccessoryState).not.toHaveBeenCalled()
+
+    // Next sync retries registration and activates live state pushes.
+    await bridge.sync([allDiscovered[0]])
+    expect(spies.registerPlatformAccessories).toHaveBeenCalledTimes(2)
+    state.applyDelta({ 'UserAirconSettings.isOn': false })
+    expect(spies.updateAccessoryState).toHaveBeenCalledWith(
+      'matter-uuid-matter:NEO123456',
+      'thermostat',
+      { systemMode: 0 },
+    )
+    bridge.dispose()
+  })
+
+  it('logs updatePlatformAccessories errors without throwing or aborting stale cleanup', async () => {
+    const { host, spies, log } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+
+    await bridge.sync([allDiscovered[0], allDiscovered[2]])
+    spies.updatePlatformAccessories.mockRejectedValueOnce(new Error('update failed'))
+
+    await bridge.sync([allDiscovered[0]])
+    expect(log.error).toHaveBeenCalledWith('Failed to update Matter accessories: update failed')
+    expect(spies.unregisterPlatformAccessories).toHaveBeenCalledTimes(1)
+    bridge.dispose()
+  })
+
+  it('does not push state updates to an unregistered endpoint while registerPlatformAccessories is pending', async () => {
+    const { host, spies, state } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+
+    let releaseRegister!: () => void
+    spies.registerPlatformAccessories.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      releaseRegister = resolve
+    }))
+
+    const pending = bridge.sync([allDiscovered[0]])
+    await vi.waitFor(() => expect(spies.registerPlatformAccessories).toHaveBeenCalledTimes(1))
+
+    // An MQTT push arriving mid-registration must not touch an endpoint that isn't registered yet.
+    spies.updateAccessoryState.mockClear()
+    state.applyDelta({ 'UserAirconSettings.isOn': true })
+    expect(spies.updateAccessoryState).not.toHaveBeenCalled()
+
+    releaseRegister()
+    await pending
+
+    // Once registration resolves, live state pushes are active.
+    state.applyDelta({ 'UserAirconSettings.isOn': false })
+    expect(spies.updateAccessoryState).toHaveBeenCalledWith(
+      'matter-uuid-matter:NEO123456',
+      'thermostat',
+      { systemMode: 0 },
+    )
+    bridge.dispose()
+  })
+
+  it('keeps prior bindings and cached limits unmutated when updatePlatformAccessories rejects so a later sync pushes changedLimits', async () => {
+    const { host, spies, state, log } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+    const masterUuid = 'matter-uuid-matter:NEO123456'
+
+    // First sync registers Master with fixture NV_Limits (16..30).
+    await bridge.sync([allDiscovered[0]])
+
+    // Narrow NV_Limits and fail updatePlatformAccessories on the second sync.
+    state.applyDelta({
+      'NV_Limits.UserSetpoint_oC.setHeat_Max': 28,
+      'NV_Limits.UserSetpoint_oC.setCool_Min': 18,
+    })
+    spies.updateAccessoryState.mockClear()
+    spies.updatePlatformAccessories.mockRejectedValueOnce(new Error('update failed'))
+
+    await bridge.sync([allDiscovered[0]])
+    expect(log.error).toHaveBeenCalledWith('Failed to update Matter accessories: update failed')
+    expect(spies.updateAccessoryState).not.toHaveBeenCalled()
+
+    // Prior binding (still registered with 16..30 limits) remains active — 29C is not clamped to 28C.
+    state.applyDelta({ 'UserAirconSettings.TemperatureSetpoint_Heat_oC': 29 })
+    expect(spies.updateAccessoryState).toHaveBeenCalledWith(
+      masterUuid,
+      'thermostat',
+      { occupiedHeatingSetpoint: 2900 },
+    )
+
+    // Subsequent sync succeeds and still detects changedLimits() against the unmutated cached clusters.
+    spies.updateAccessoryState.mockClear()
+    await bridge.sync([allDiscovered[0]])
+    const updatedLimitWrite = spies.updateAccessoryState.mock.calls
+      .find(call => call[0] === masterUuid && 'maxHeatSetpointLimit' in (call[2] as object))
+    expect(updatedLimitWrite?.[2]).toMatchObject({
+      maxHeatSetpointLimit: 2800,
+      minCoolSetpointLimit: 1800,
+      occupiedHeatingSetpoint: 2800,
+      occupiedCoolingSetpoint: expect.any(Number),
+    })
+    bridge.dispose()
+  })
+
+  it.each(['register', 'update', 'unregister'] as const)('stops later stages and state pushes when disposed during %s', async (stage) => {
+    const { host, spies, state } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+    const stale = { UUID: 'matter-uuid-matter:stale', displayName: 'Stale', context: {} } as never
+
+    if (stage === 'register') {
+      bridge.configureAccessory({ UUID: 'matter-uuid-matter:NEO123456', displayName: 'Master', context: {} } as never)
+      bridge.configureAccessory(stale)
+    }
+    else {
+      await bridge.sync([allDiscovered[0]])
+      bridge.configureAccessory(stale)
+    }
+
+    const op = stage === 'register'
+      ? spies.registerPlatformAccessories
+      : stage === 'update'
+        ? spies.updatePlatformAccessories
+        : spies.unregisterPlatformAccessories
+
+    let release!: () => void
+    op.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      release = resolve
+    }))
+
+    spies.updateAccessoryState.mockClear()
+    const pending = bridge.sync([allDiscovered[0]])
+    await vi.waitFor(() => expect(op).toHaveBeenCalled())
+    bridge.dispose()
+    release()
+    await pending
+
+    if (stage === 'register') {
+      expect(spies.updatePlatformAccessories).not.toHaveBeenCalled()
+      expect(spies.unregisterPlatformAccessories).not.toHaveBeenCalled()
+      expect(spies.updateAccessoryState).not.toHaveBeenCalled()
+    }
+    else if (stage === 'update') {
+      expect(spies.unregisterPlatformAccessories).not.toHaveBeenCalled()
+      expect(spies.updateAccessoryState).not.toHaveBeenCalled()
+    }
+
+    // Disposed bridge ignores further sync calls and state deltas.
+    spies.registerPlatformAccessories.mockClear()
+    spies.updateAccessoryState.mockClear()
+    await bridge.sync([allDiscovered[0]])
+    state.applyDelta({ 'UserAirconSettings.isOn': true })
+    expect(spies.registerPlatformAccessories).not.toHaveBeenCalled()
+    expect(spies.updateAccessoryState).not.toHaveBeenCalled()
+  })
+
+  it('catches both sync throws and async rejections from updateAccessoryState during state changes', async () => {
+    const { host, spies, state, log } = makeHost({}, { externalsOnly: false })
+    const bridge = new MatterBridge(host)
+    await bridge.sync([allDiscovered[0]])
+
+    // Sync throw -> caught by MatterBridge.pushState and logged at error level.
+    spies.updateAccessoryState.mockImplementationOnce(() => {
+      throw new Error('sync boom')
+    })
+    expect(() => state.applyDelta({ 'UserAirconSettings.isOn': true })).not.toThrow()
+    expect(log.error).toHaveBeenCalledWith('Failed to update Matter accessory "Air Conditioner": sync boom')
+
+    // Async rejection -> caught by cluster push helper and logged at debug level.
+    spies.updateAccessoryState.mockRejectedValueOnce(new Error('async reject'))
+    state.applyDelta({ 'UserAirconSettings.isOn': false })
+    await vi.waitFor(() => expect(log.debug).toHaveBeenCalledWith(expect.stringMatching(/async reject/)))
+    bridge.dispose()
+  })
+
+  it('works cleanly on Homebridge 2.0–2.4 hosts lacking isMatterExternalsOnly, clusterNames, types, and status', async () => {
+    const { host, spies, state } = makeHost({}, {
+      externalsOnly: undefined,
+      withClusterMetadata: false,
+      withStatus: false,
+    })
+    const bridge = new MatterBridge(host)
+    expect(bridge.isSupported).toBe(true)
+
+    await bridge.sync(allDiscovered)
+    expect(spies.registerPlatformAccessories).toHaveBeenCalledTimes(1)
+    const registered = spies.registerPlatformAccessories.mock.calls[0][2] as { UUID: string }[]
+    expect(registered).toHaveLength(allDiscovered.length)
+
+    spies.updateAccessoryState.mockClear()
+    state.applyDelta({ 'UserAirconSettings.isOn': true, 'UserAirconSettings.Mode': 'HEAT' })
+    expect(spies.updateAccessoryState).toHaveBeenCalledWith(
+      'matter-uuid-matter:NEO123456',
+      'thermostat',
+      { systemMode: 4 },
+    )
+    bridge.dispose()
   })
 })

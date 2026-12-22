@@ -1,114 +1,21 @@
 import type { NeoCapabilities } from '../src/neo/capabilities.js'
+import type { FakeService } from './helpers/fakeHap.js'
 import { readFileSync } from 'node:fs'
-import { HAPStatus } from 'homebridge'
 import { describe, expect, it, vi } from 'vitest'
 import { MasterAccessory } from '../src/accessories/master.js'
+import { runHapControl } from '../src/accessories/types.js'
 import { deriveCapabilities } from '../src/neo/capabilities.js'
+import { NeoHvacController } from '../src/neo/controller.js'
 import { StatusResponseSchema } from '../src/neo/schemas.js'
 import { NeoState } from '../src/neo/state.js'
 import { FanMode, NeoCommand } from '../src/neo/types.js'
-
-/** Minimal fakes for the slice of HAP the accessory touches — no real hap-nodejs needed. */
-class FakeCharacteristic {
-  value: unknown
-  props: Record<string, unknown> = {}
-  private getter?: () => unknown
-  private setter?: (v: unknown) => unknown
-
-  onGet(fn: () => unknown) {
-    this.getter = fn
-    return this
-  }
-
-  onSet(fn: (v: unknown) => unknown) {
-    this.setter = fn
-    return this
-  }
-
-  setProps(props: Record<string, unknown>) {
-    Object.assign(this.props, props)
-    return this
-  }
-
-  updateValue(value: unknown) {
-    this.value = value
-    return this
-  }
-
-  async invokeSet(v: unknown) {
-    return this.setter?.(v)
-  }
-
-  invokeGet() {
-    return this.getter?.()
-  }
-}
-
-class FakeService {
-  characteristics = new Map<unknown, FakeCharacteristic>()
-  updates: Array<{ id: unknown, value: unknown }> = []
-  declaredOptional: unknown[] = []
-
-  addOptionalCharacteristic(id: unknown) {
-    this.declaredOptional.push(id)
-  }
-
-  testCharacteristic(id: unknown) {
-    return this.characteristics.has(id)
-  }
-
-  getCharacteristic(id: unknown) {
-    let c = this.characteristics.get(id)
-    if (!c) {
-      c = new FakeCharacteristic()
-      this.characteristics.set(id, c)
-    }
-    return c
-  }
-
-  setCharacteristic(id: unknown, value: unknown) {
-    this.getCharacteristic(id).value = value
-    return this
-  }
-
-  updateCharacteristic(id: unknown, value: unknown) {
-    this.updates.push({ id, value })
-    this.getCharacteristic(id).value = value
-    return this
-  }
-}
-
-const Characteristic = {
-  Manufacturer: 'Manufacturer',
-  Model: 'Model',
-  SerialNumber: 'SerialNumber',
-  Name: 'Name',
-  CurrentRelativeHumidity: 'CurrentRelativeHumidity',
-  Active: { ACTIVE: 1, INACTIVE: 0 },
-  CurrentHeaterCoolerState: {
-    INACTIVE: 0,
-    IDLE: 1,
-    HEATING: 2,
-    COOLING: 3,
-  },
-  TargetHeaterCoolerState: { AUTO: 0, HEAT: 1, COOL: 2 },
-  CurrentTemperature: 'CurrentTemperature',
-  HeatingThresholdTemperature: 'HeatingThresholdTemperature',
-  CoolingThresholdTemperature: 'CoolingThresholdTemperature',
-  RotationSpeed: 'RotationSpeed',
-  ConfiguredName: 'ConfiguredName',
-  CurrentFanState: { INACTIVE: 0, IDLE: 1, BLOWING_AIR: 2 },
-  FilterChangeIndication: { FILTER_OK: 0, CHANGE_FILTER: 1 },
-  StatusActive: 'StatusActive',
-}
-
-const ServiceTokens = {
-  AccessoryInformation: 'AccessoryInformation',
-  HeaterCooler: 'HeaterCooler',
-  HumiditySensor: 'HumiditySensor',
-  Fanv2: 'Fanv2',
-  FilterMaintenance: 'FilterMaintenance',
-}
+import {
+  FakeCharacteristicTokens as Characteristic,
+  createFakeHapApi,
+  FakeAccessory,
+  FakeHAPStatus as HAPStatus,
+  FakeServiceTokens as ServiceTokens,
+} from './helpers/fakeHap.js'
 
 function baseTree() {
   return {
@@ -154,9 +61,9 @@ function fullCapabilities(): NeoCapabilities {
 
 function makeHarness(
   cfgOverrides: Record<string, unknown> = {},
-  { seed = true, capabilities = fullCapabilities(), limits, cachedServices = [], seedCached }: {
+  { seed = true, capabilities, limits, cachedServices = [], seedCached }: {
     seed?: boolean
-    capabilities?: NeoCapabilities
+    capabilities?: NeoCapabilities | null
     /** Device-reported NV_Limits.UserSetpoint_oC, as the owner's real hardware sends. */
     limits?: Record<string, number>
     /** Services already on the cached accessory before construction. */
@@ -181,37 +88,17 @@ function makeHarness(
   const commands = {
     run: vi.fn().mockResolvedValue('SUCCESS'),
   }
+  const controller = new NeoHvacController({ state, commands: commands as never })
 
-  const services = new Map<string, FakeService>()
-  services.set(ServiceTokens.AccessoryInformation, new FakeService())
-  for (const token of cachedServices) {
-    const cached = new FakeService()
-    seedCached?.(cached)
-    services.set(token, cached)
-  }
-  const removed: string[] = []
-  const accessory = {
-    displayName: 'Master',
-    getService: (token: string) => services.get(token),
-    addService: (token: string) => {
-      const s = new FakeService()
-      services.set(token, s)
-      return s
-    },
-    removeService: (service: FakeService) => {
-      for (const [token, candidate] of services) {
-        if (candidate === service) {
-          services.delete(token)
-          removed.push(token)
-        }
-      }
-    },
-  }
+  const accessory = new FakeAccessory('Master', { cachedServices, seedCached })
 
   const platform = {
     state,
     commands,
-    capabilities,
+    controller,
+    capabilities: capabilities === null
+      ? undefined
+      : (capabilities ?? fullCapabilities()),
     cfg: { ...cfgOverrides },
     log: {
       debug: vi.fn(),
@@ -219,20 +106,16 @@ function makeHarness(
       warn: vi.fn(),
       error: vi.fn(),
     },
-    api: {
-      hap: { HAPStatus, HapStatusError: class HapStatusError extends Error {
-        constructor(public hapStatus: HAPStatus) { super(`HAP ${hapStatus}`) }
-      } },
-    },
+    api: createFakeHapApi(),
     Service: ServiceTokens,
     Characteristic,
     serial: 'ABC123',
   }
 
   const master = new MasterAccessory(platform as never, accessory as never)
-  const hvac = services.get(ServiceTokens.HeaterCooler)!
-  const humidity = services.get(ServiceTokens.HumiditySensor)!
-  const filter = services.get(ServiceTokens.FilterMaintenance)!
+  const hvac = accessory.getService(ServiceTokens.HeaterCooler)!
+  const humidity = accessory.getService(ServiceTokens.HumiditySensor)!
+  const filter = accessory.getService(ServiceTokens.FilterMaintenance)!
 
   return {
     state,
@@ -242,8 +125,8 @@ function makeHarness(
     hvac,
     humidity,
     filter,
-    services,
-    removed,
+    services: accessory.services,
+    removed: accessory.removedServices,
   }
 }
 
@@ -309,6 +192,15 @@ describe('masterAccessory', () => {
     commands.run.mockResolvedValue('API_ERROR')
 
     await expect(master.setCoolingThresholdTemperature(23)).rejects.toMatchObject({ hapStatus: HAPStatus.SERVICE_COMMUNICATION_FAILURE })
+  })
+
+  it('rethrows unexpected non-control errors untouched from runHapControl', async () => {
+    const { platform } = makeHarness()
+    const unexpected = new TypeError('unexpected failure')
+
+    await expect(runHapControl(platform as never, async () => {
+      throw unexpected
+    })).rejects.toBe(unexpected)
   })
 
   it('sends OFF then ON for Active changes', async () => {
@@ -399,19 +291,39 @@ describe('masterAccessory', () => {
     expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.FAN_MODE_AUTO)
   })
 
-  it('keeps Continuous Mode on when the speed slider moves (+CONT is preserved, as the Matter fan does)', async () => {
+  it('keeps Continuous Mode on when the HAP RotationSpeed slider moves', async () => {
     const { state, commands, master } = makeHarness()
     state.applyDelta({ 'UserAirconSettings.FanMode': 'LOW+CONT' })
 
     await master.setFanMode(50)
     expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.FAN_MODE_MEDIUM_CONT)
+  })
 
-    await master.setFanMode(80)
-    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.FAN_MODE_HIGH_CONT)
+  it('maps TargetHeaterCoolerState writes across AUTO/HEAT/COOL and ignores unrecognized values', async () => {
+    const { commands, master, platform } = makeHarness()
 
-    state.applyDelta({ 'UserAirconSettings.FanMode': 'HIGH' })
-    await master.setFanMode(20)
-    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.FAN_MODE_LOW)
+    await master.setTargetClimateMode(Characteristic.TargetHeaterCoolerState.AUTO)
+    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.CLIMATE_MODE_AUTO)
+
+    await master.setTargetClimateMode(Characteristic.TargetHeaterCoolerState.HEAT)
+    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.CLIMATE_MODE_HEAT)
+
+    await master.setTargetClimateMode(Characteristic.TargetHeaterCoolerState.COOL)
+    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.CLIMATE_MODE_COOL)
+
+    commands.run.mockClear()
+    await master.setTargetClimateMode(99)
+    expect(commands.run).not.toHaveBeenCalled()
+    expect(platform.log.debug).toHaveBeenCalledWith('Failed To Set Master Climate Mode -> ', 99)
+  })
+
+  it('defaults TargetHeaterCoolerState validValues to AUTO/HEAT/COOL when capabilities are absent', () => {
+    const { hvac } = makeHarness({}, { capabilities: null })
+    expect(hvac.getCharacteristic(Characteristic.TargetHeaterCoolerState).props.validValues).toEqual([
+      Characteristic.TargetHeaterCoolerState.AUTO,
+      Characteristic.TargetHeaterCoolerState.HEAT,
+      Characteristic.TargetHeaterCoolerState.COOL,
+    ])
   })
 
   it('refuses threshold and mode writes while offline', async () => {

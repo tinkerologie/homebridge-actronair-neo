@@ -1,11 +1,17 @@
 import type { StatusTree } from '../src/neo/schemas.js'
 import { readFileSync } from 'node:fs'
-import { HAPStatus } from 'homebridge'
 import { describe, expect, it, vi } from 'vitest'
 import { AfterHoursAccessory } from '../src/accessories/afterHours.js'
+import { NeoHvacController } from '../src/neo/controller.js'
 import { StatusResponseSchema } from '../src/neo/schemas.js'
 import { NeoState } from '../src/neo/state.js'
 import { NeoCommand } from '../src/neo/types.js'
+import {
+  createFakeHapApi,
+  FakeAccessory,
+  FakeCharacteristicTokens,
+  FakeServiceTokens,
+} from './helpers/fakeHap.js'
 
 const baseTree = StatusResponseSchema.parse(
   JSON.parse(readFileSync('test/fixtures/rest-status.json', 'utf8')),
@@ -24,69 +30,6 @@ function tree(overrides: { Enabled?: boolean, Duration?: number } = {}): StatusT
   }
 }
 
-/** Minimal fakes for the slice of HAP this accessory touches. */
-class FakeCharacteristic {
-  value: unknown
-  props: Record<string, unknown> = {}
-  private getHandler?: () => unknown
-  private setHandler?: (v: unknown) => unknown
-  onGet(fn: () => unknown) {
-    this.getHandler = fn
-    return this
-  }
-
-  onSet(fn: (v: unknown) => unknown) {
-    this.setHandler = fn
-    return this
-  }
-
-  setProps(props: Record<string, unknown>) {
-    this.props = props
-    return this
-  }
-
-  updateValue(value: unknown) {
-    this.value = value
-    return this
-  }
-
-  async invokeGet() { return this.getHandler?.() }
-  async invokeSet(v: unknown) { return this.setHandler?.(v) }
-}
-
-class FakeService {
-  characteristics = new Map<string, FakeCharacteristic>()
-  getCharacteristic(id: string) {
-    if (!this.characteristics.has(id))
-      this.characteristics.set(id, new FakeCharacteristic())
-    return this.characteristics.get(id)!
-  }
-
-  setCharacteristic(id: string, value: unknown) {
-    this.getCharacteristic(id).value = value
-    return this
-  }
-
-  updateCharacteristic(id: string, value: unknown) {
-    this.getCharacteristic(id).value = value
-    return this
-  }
-}
-
-class FakeAccessory {
-  services = new Map<string, FakeService>()
-  constructor(public displayName: string) {
-    this.services.set('AccessoryInformation', new FakeService())
-  }
-
-  getService(type: string) { return this.services.get(type) }
-  addService(type: string) {
-    const s = new FakeService()
-    this.services.set(type, s)
-    return s
-  }
-}
-
 function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   const state = new NeoState()
   state.replace(initialTree)
@@ -94,6 +37,7 @@ function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   const commands = {
     run: vi.fn(async () => 'SUCCESS'),
   }
+  const controller = new NeoHvacController({ state, commands: commands as never })
   const log = {
     debug: vi.fn(),
     info: vi.fn(),
@@ -103,64 +47,55 @@ function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   return {
     state,
     commands,
+    controller,
     log,
     serial: 'NEO000000',
     cfg: {},
-    Service: { AccessoryInformation: 'AccessoryInformation', Valve: 'Valve' },
-    Characteristic: {
-      Manufacturer: 'Manufacturer',
-      Model: 'Model',
-      Name: 'Name',
-      Active: 'Active',
-      InUse: 'InUse',
-      ValveType: 'ValveType',
-      SetDuration: 'SetDuration',
-      SerialNumber: 'SerialNumber',
-    },
-    api: {
-      hap: { HAPStatus, HapStatusError: class HapStatusError extends Error {} },
-    },
+    Service: FakeServiceTokens,
+    Characteristic: FakeCharacteristicTokens,
+    api: createFakeHapApi(),
   } as never
 }
 
 function build(initialTree: StatusTree, cloudConnected = true) {
   const platform = makePlatform(initialTree, cloudConnected)
-  const accessory = new FakeAccessory('After Hours') as never
-  const afterHours = new AfterHoursAccessory(platform, accessory)
-  const service = (accessory as unknown as FakeAccessory).getService('Valve')!
+  const accessory = new FakeAccessory('After Hours')
+  const afterHours = new AfterHoursAccessory(platform, accessory as never)
+  const service = accessory.getService(FakeServiceTokens.Valve)!
   return {
     platform: platform as unknown as { state: NeoState, commands: { run: ReturnType<typeof vi.fn> } },
     accessory,
     afterHours,
     service,
-    active: service.getCharacteristic('Active'),
-    duration: service.getCharacteristic('SetDuration'),
+    active: service.getCharacteristic(FakeCharacteristicTokens.Active),
+    duration: service.getCharacteristic(FakeCharacteristicTokens.SetDuration),
   }
 }
 
 describe('afterHoursAccessory', () => {
   it('has a unique serial number matching its Matter counterpart', () => {
     const { accessory } = build(tree({} as never))
-    const info = (accessory as unknown as FakeAccessory).getService('AccessoryInformation')!
-    expect(info.getCharacteristic('SerialNumber').value).toBe('NEO000000-after-hours')
+    const info = accessory.getService(FakeServiceTokens.AccessoryInformation)!
+    expect(info.getCharacteristic(FakeCharacteristicTokens.SerialNumber).value).toBe('NEO000000-after-hours')
   })
 
-  it('reads AfterHours.Enabled', () => {
-    const { afterHours } = build(tree({ Enabled: true }))
-    expect(afterHours.getActive()).toBe(1)
+  it('reads AfterHours.Enabled via Active and InUse characteristics', () => {
+    const { active, service } = build(tree({ Enabled: true }))
+    expect(active.invokeGet()).toBe(1)
+    expect(service.getCharacteristic(FakeCharacteristicTokens.InUse).invokeGet()).toBe(1)
   })
 
-  it('sends AFTER_HOURS_ON / AFTER_HOURS_OFF', async () => {
-    const { afterHours, platform } = build(tree({ Enabled: false }))
-    await afterHours.setActive(true)
+  it('sends AFTER_HOURS_ON / AFTER_HOURS_OFF via Active characteristic', async () => {
+    const { active, platform } = build(tree({ Enabled: false }))
+    await active.invokeSet(1)
     expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AFTER_HOURS_ON)
-    await afterHours.setActive(false)
+    await active.invokeSet(0)
     expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AFTER_HOURS_OFF)
   })
 
-  it('reads AfterHours.Duration converted from wire minutes to HomeKit seconds', () => {
-    const { afterHours } = build(tree({ Duration: 120 }))
-    expect(afterHours.getDuration()).toBe(7200)
+  it('reads AfterHours.Duration converted from wire minutes to HomeKit seconds via SetDuration', () => {
+    const { duration } = build(tree({ Duration: 120 }))
+    expect(duration.invokeGet()).toBe(7200)
   })
 
   it('exposes the SetDuration characteristic with range 1800-28800 seconds, step 1800 (30-480 min, step 30)', () => {
@@ -168,9 +103,9 @@ describe('afterHoursAccessory', () => {
     expect(duration.props).toEqual({ minValue: 1800, maxValue: 28800, minStep: 1800 })
   })
 
-  it('sends AFTER_HOURS_DURATION with the value converted from HomeKit seconds to wire minutes', async () => {
-    const { afterHours, platform } = build(tree({ Duration: 120 }))
-    await afterHours.setDuration(14400) // 240 minutes
+  it('sends AFTER_HOURS_DURATION with the value converted from HomeKit seconds to wire minutes via SetDuration', async () => {
+    const { duration, platform } = build(tree({ Duration: 120 }))
+    await duration.invokeSet(14400) // 240 minutes
     expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AFTER_HOURS_DURATION, { duration: 240 })
   })
 

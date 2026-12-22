@@ -35,8 +35,13 @@ export interface NeoMqttOptions {
   userEmail?: string
   /** Test seam — the real value is `mqtt.connect`; tests inject a fake client factory. */
   connectImpl?: typeof mqttPkg.connect
-  /** Fires whenever `healthy` transitions, so the caller (platform.ts) can re-time its poll loop immediately instead of waiting for the next scheduled tick. */
+  /** Fires whenever `healthy` transitions, so the caller (NeoSession) can re-time its poll loop immediately instead of waiting for the next scheduled tick. */
   onHealthChange?: (healthy: boolean) => void
+  /**
+   * Optional single-owner callback for REST resync cloud-connectivity updates.
+   * When omitted (standalone tests), falls back to updating `state.setCloudConnected`.
+   */
+  onCloudConnected?: (online: boolean) => void
 }
 
 /** Removes exactly the listeners `wire()` attached to a client, and nothing else. */
@@ -45,7 +50,7 @@ const detachers = new WeakMap<MqttClient, () => void>()
 /**
  * MQTT push transport. Overlays the REST poll loop, it never replaces it: every failure
  * here — discovery, TLS, auth, a malformed payload — is caught, logged and backed off,
- * never thrown. `platform.ts` decides how fast to keep polling based on `healthy`, driven by
+ * never thrown. `NeoSession` (`src/neo/session.ts`) decides how fast to keep polling based on `healthy`, driven by
  * `onHealthChange`.
  *
  * Client id / session: a fresh random id and `clean: true` on every connect. Session
@@ -379,7 +384,7 @@ export class NeoMqtt {
    * previously had some is treated as suspect (a transient/partial payload) rather than
    * applied, so a bad message can't wipe every zone accessory's state.
    *
-   * Deliberately NOT applied to the plain REST poll in platform.ts, which calls
+   * Deliberately NOT applied to the plain REST poll in `NeoSession` (`src/neo/session.ts`), which calls
    * `state.replace()` directly — that's what keeps this safeguard itself from being able to
    * wedge state forever on a device that has genuinely lost every zone (deleted them, a
    * factory reset, etc): the poll path always wins eventually, at most one poll interval
@@ -407,7 +412,12 @@ export class NeoMqtt {
   private async doResync(): Promise<void> {
     try {
       const status = await this.opts.rest.getStatus(this.opts.serial)
-      this.opts.state.setCloudConnected(status.isOnline)
+      if (this.stopped)
+        return
+      if (this.opts.onCloudConnected)
+        this.opts.onCloudConnected(status.isOnline)
+      else
+        this.opts.state.setCloudConnected(status.isOnline)
       this.applyReplace(status.lastKnownState, 'resync')
     }
     catch (error) {

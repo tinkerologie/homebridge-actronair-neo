@@ -29,6 +29,20 @@ const numeric = z.preprocess(
 )
 
 /**
+ * An identifier the cloud sends as a string on most units but as a bare number on some (a model
+ * number of `561`, a numeric family/serial, bus designator, or numeric zone title). A strict
+ * `z.string()` would fail the whole status parse over a label (see `numeric` above for why
+ * that is so costly), while `z.coerce.string()` silently turns `null` into `"null"`. Accepting
+ * only `string | number` and stringifying rejects `null`, booleans, and objects identically
+ * across REST snapshots and MQTT deltas. Mirrors upstream ActronAirAPI 6411d4c / fd92a1d.
+ */
+const identifierLeaf = z.union([
+  z.string(),
+  z.number(),
+]).transform(String)
+const identifier = identifierLeaf.optional()
+
+/**
  * RemoteZoneInfo[i].Sensors is keyed by the *system serial* (same key repeats across every
  * zone) — never a sensor id. Identity lives in NV_Kind: "ZS: <serial>" for a wireless zone
  * sensor (joined against AirconSystem.Peripherals by serial), or a bus designator like "C1"
@@ -40,7 +54,7 @@ const ZoneSensorEntrySchema = z.looseObject({
 
 export const ZoneInfoSchema = z.looseObject({
   NV_Exists: z.boolean().optional(),
-  NV_Title: z.string().optional(),
+  NV_Title: identifier,
   // All `numeric`: a zone's live reading is the field most likely to go absent (the sensor
   // drops out), and one "NA" on a plain numeric would otherwise fail the whole status parse.
   LiveTemp_oC: numeric,
@@ -66,7 +80,7 @@ export const UserAirconSettingsSchema = z.looseObject({
   /**
    * How far (either way) a zone setpoint may sit from the master's on Neo. The Neo app
    * constrains zones with this, not with NV_Limits' VarianceAbove/BelowMaster* keys, which Neo
-   * reports as 0 (they are meaningful on Que). See resolveZoneVariance() in zone.ts.
+   * reports as 0 (they are meaningful on Que). See resolveZoneVariance() in capabilities.ts.
    */
   ZoneTemperatureSetpointVariance_oC: numeric,
   AfterHours: z.looseObject({
@@ -99,21 +113,26 @@ export const UserAirconSettingsSchema = z.looseObject({
   }).optional(),
 })
 
+const PeripheralSchema = z.looseObject({
+  SerialNumber: identifier,
+  ConnectionState: z.string().optional(),
+  // Coerced consistent with NV_Limits/OutdoorUnit — cloud numerics have arrived as
+  // strings elsewhere, and this feeds the zone Battery service directly.
+  RemainingBatteryCapacity_pc: numeric,
+  RSSI: z.looseObject({
+    Local: numeric,
+  }).optional(),
+})
+
+const BusSensorSchema = z.looseObject({
+  Designator: identifier,
+  Detected: z.boolean().optional(),
+})
+
 /**
  * Model/capability identity, consumed by neo/capabilities.ts to derive NeoCapabilities
  * (fan speeds, AUTO support, model label for AccessoryInformation, etc).
  */
-/**
- * An identifier the cloud sends as a string on most units but as a bare number on some (a model
- * number of `561`, a numeric family or serial). A strict `z.string()` would fail the whole status
- * parse over a label (see `numeric` above for why that is so costly), so numbers are accepted and
- * stringified. Mirrors upstream ActronAirAPI 6411d4c / fd92a1d.
- */
-const identifier = z.union([
-  z.string(),
-  z.number(),
-]).transform(String).optional()
-
 export const AirconSystemSchema = z.looseObject({
   MasterWCModel: identifier,
   IndoorUnit: z.looseObject({
@@ -133,24 +152,12 @@ export const AirconSystemSchema = z.looseObject({
    * <SerialNumber>") by neo/sensors.ts to resolve real per-zone battery/RSSI/connection —
    * NOT read directly by any accessory.
    */
-  Peripherals: z.array(z.looseObject({
-    SerialNumber: identifier,
-    ConnectionState: z.string().optional(),
-    // Coerced consistent with NV_Limits/OutdoorUnit — cloud numerics have arrived as
-    // strings elsewhere, and this feeds the zone Battery service directly.
-    RemainingBatteryCapacity_pc: numeric,
-    RSSI: z.looseObject({
-      Local: numeric,
-    }).optional(),
-  })).optional(),
+  Peripherals: z.array(PeripheralSchema).optional(),
   /**
    * Wired bus sensors (C1-C3, RS1-RS3). Joined against RemoteZoneInfo[i].Sensors[key].NV_Kind
    * by neo/sensors.ts to resolve wired-zone connection state — these sensors have no battery.
    */
-  Sensors: z.array(z.looseObject({
-    Designator: z.string().optional(),
-    Detected: z.boolean().optional(),
-  })).optional(),
+  Sensors: z.array(BusSensorSchema).optional(),
 })
 
 export const StatusTreeSchema = z.looseObject({
@@ -183,7 +190,6 @@ export const StatusTreeSchema = z.looseObject({
   MasterInfo: z.looseObject({
     LiveTemp_oC: numeric,
     LiveHumidity_pc: numeric,
-    ControlAllZones: z.boolean().optional(),
     // Coerced consistent with NV_Limits: this is a sentinel-bearing numeric (3000 = "no
     // reading") consumed directly by the outdoor temperature sensor gating logic.
     LiveOutdoorTemp_oC: numeric,
@@ -191,8 +197,6 @@ export const StatusTreeSchema = z.looseObject({
   LiveAircon: z.looseObject({
     CompressorMode: z.string().optional(),
     AmRunningFan: z.boolean().optional(),
-    CompressorChasingTemperature: numeric,
-    CompressorLiveTemperature: numeric,
     OutdoorUnit: z.looseObject({
       AmbientSensErr: z.boolean().optional(),
     }).optional(),
@@ -247,85 +251,205 @@ export const StatusChangeSchema = z.preprocess((val) => {
 }))
 
 /**
- * The MQTT delta boundary: `NeoState.applyDelta()` (state.ts) only ever writes a path/value
- * pair that appears here, keyed by its bracket-normalized form (see normalizeDeltaPath) so
- * one entry covers every `RemoteZoneInfo[N]` / `AirconSystem.Peripherals[N]` /
- * `AirconSystem.Sensors[N]` index instead of enumerating indices. Everything else is
- * reported as rejected, never stored — status-change payloads are untrusted network input,
- * unlike REST/full-status which is Zod-validated as a whole tree via StatusTreeSchema.
+ * Single source of truth for MQTT delta validation and consumed-ancestor detection: derived
+ * directly by walking `StatusTreeSchema`, so REST snapshot schemas and MQTT status-change
+ * deltas can never drift in which paths are consumed or how each leaf is validated.
  *
- * This list is deliberately narrower than StatusTreeSchema: only paths some accessory,
- * capability getter, or sensor resolver actually calls `state.get()` on (see the WATCHED
- * tables in src/accessories/*.ts and src/neo/capabilities.ts). A field like
- * LiveAircon.CompressorLiveTemperature is real and REST-validated but nothing reads it via
- * applyDelta's path today, so it is intentionally absent — add it here when something starts
- * consuming it, not preemptively.
- *
- * Reject-vs-coerce follows the same rule schemas.ts already uses elsewhere: every numeric
- * field uses the shared `numeric` schema above (string digits coerced, "NA"/null/"" →
- * undefined, matching what the REST tree accepts for the same field); everything else
- * (including booleans — never coerced, "true" is not true) must arrive as its real type or
- * the whole delta is rejected.
+ * Bracketed array-of-object paths (`RemoteZoneInfo[]`, `AirconSystem.Peripherals[]`,
+ * `AirconSystem.Sensors[]`) collapse to `[]` to match `normalizeDeltaPath()`. Wrapper layers
+ * (`optional` / `default`) are unwrapped at each leaf so optional snapshot fields still reject
+ * `undefined` and `null` on MQTT deltas (while `numeric` keeps its documented absent-numeric
+ * sentinel preprocessing across both REST and MQTT).
  */
-const ALLOWED_DELTA_PATHS: Record<string, z.ZodType> = {
-  'UserAirconSettings.isOn': z.boolean(),
-  'UserAirconSettings.Mode': z.string(),
-  'UserAirconSettings.FanMode': z.string(),
-  'UserAirconSettings.AwayMode': z.boolean(),
-  'UserAirconSettings.QuietMode': z.boolean(),
-  'UserAirconSettings.EnabledZones': z.array(z.boolean()),
-  'UserAirconSettings.TemperatureSetpoint_Cool_oC': numeric,
-  'UserAirconSettings.TemperatureSetpoint_Heat_oC': numeric,
-  'UserAirconSettings.ZoneTemperatureSetpointVariance_oC': numeric,
-  'UserAirconSettings.AfterHours.Enabled': z.boolean(),
-  'UserAirconSettings.AfterHours.Duration': numeric,
-  'UserAirconSettings.TurboMode.Supported': z.boolean(),
-  'UserAirconSettings.TurboMode.Enabled': z.boolean(),
-  'UserAirconSettings.VFT.Supported': z.boolean(),
-  'UserAirconSettings.QuietModeEnabled': z.boolean(),
+function unwrapOptionalOrDefault(schema: z.ZodType): z.ZodType {
+  if (schema instanceof z.ZodOptional || schema instanceof z.ZodDefault)
+    return unwrapOptionalOrDefault(schema.unwrap() as z.ZodType)
+  return schema
+}
 
-  'AirconSystem.MasterWCModel': z.coerce.string(),
-  'AirconSystem.IndoorUnit.NV_ModelNumber': z.coerce.string(),
-  'AirconSystem.IndoorUnit.NV_SupportedFanModes': numeric,
-  'AirconSystem.IndoorUnit.NV_AutoFanEnabled': z.boolean(),
-  'AirconSystem.OutdoorUnit.Family': z.coerce.string(),
-  'AirconSystem.OutdoorUnit.Capacity_kW': numeric,
-  'AirconSystem.Peripherals[].SerialNumber': z.coerce.string(),
-  'AirconSystem.Peripherals[].ConnectionState': z.coerce.string(),
-  'AirconSystem.Peripherals[].RemainingBatteryCapacity_pc': numeric,
-  'AirconSystem.Peripherals[].RSSI.Local': numeric,
-  'AirconSystem.Sensors[].Designator': z.coerce.string(),
-  'AirconSystem.Sensors[].Detected': z.boolean(),
+function collectConsumedLeaves(
+  schema: z.ZodType,
+  prefix: string,
+  out: Record<string, z.ZodType>,
+): void {
+  const inner = unwrapOptionalOrDefault(schema)
 
-  'NV_Limits.UserSetpoint_oC.setCool_Min': numeric,
-  'NV_Limits.UserSetpoint_oC.setCool_Max': numeric,
-  'NV_Limits.UserSetpoint_oC.setHeat_Min': numeric,
-  'NV_Limits.UserSetpoint_oC.setHeat_Max': numeric,
-  'NV_Limits.UserSetpoint_oC.VarianceAboveMasterCool': numeric,
-  'NV_Limits.UserSetpoint_oC.VarianceBelowMasterCool': numeric,
-  'NV_Limits.UserSetpoint_oC.VarianceAboveMasterHeat': numeric,
-  'NV_Limits.UserSetpoint_oC.VarianceBelowMasterHeat': numeric,
+  if (inner instanceof z.ZodObject) {
+    for (const [key, child] of Object.entries(inner.shape as Record<string, z.ZodType>)) {
+      const next = prefix
+        ? `${prefix}.${key}`
+        : key
+      collectConsumedLeaves(child, next, out)
+    }
+    return
+  }
 
-  'Alerts.CleanFilter': z.boolean(),
+  if (inner instanceof z.ZodArray) {
+    const element = unwrapOptionalOrDefault(inner.element as z.ZodType)
+    if (element instanceof z.ZodObject) {
+      collectConsumedLeaves(element, `${prefix}[]`, out)
+      return
+    }
+  }
 
-  'MasterInfo.LiveTemp_oC': numeric,
-  'MasterInfo.LiveHumidity_pc': numeric,
-  'MasterInfo.LiveOutdoorTemp_oC': numeric,
+  out[prefix] = inner
+}
 
-  'LiveAircon.CompressorMode': z.string(),
-  'LiveAircon.AmRunningFan': z.boolean(),
-  'LiveAircon.OutdoorUnit.AmbientSensErr': z.boolean(),
+const ALLOWED_DELTA_PATHS: Record<string, z.ZodType> = {}
+collectConsumedLeaves(StatusTreeSchema, '', ALLOWED_DELTA_PATHS)
 
-  'RemoteZoneInfo[].NV_Exists': z.boolean(),
-  'RemoteZoneInfo[].NV_Title': z.coerce.string(),
-  'RemoteZoneInfo[].LiveTemp_oC': numeric,
-  'RemoteZoneInfo[].LiveHumidity_pc': numeric,
-  'RemoteZoneInfo[].MaxHeatSetpoint': numeric,
-  'RemoteZoneInfo[].MinHeatSetpoint': numeric,
-  'RemoteZoneInfo[].MaxCoolSetpoint': numeric,
-  'RemoteZoneInfo[].MinCoolSetpoint': numeric,
-  'RemoteZoneInfo[].TemperatureSetpoint_Heat_oC': numeric,
-  'RemoteZoneInfo[].TemperatureSetpoint_Cool_oC': numeric,
+type UnwrapSchema<T>
+  = T extends z.ZodOptional<infer Inner>
+    ? UnwrapSchema<Inner>
+    : T extends z.ZodDefault<infer Inner>
+      ? UnwrapSchema<Inner>
+      : T
+
+type ShapeLeafPaths<T, Index extends string | number>
+  = UnwrapSchema<T> extends z.ZodObject<infer Shape>
+    ? {
+        [K in keyof Shape & string]:
+        UnwrapSchema<Shape[K]> extends z.ZodObject<infer _Child>
+          ? `${K}.${ShapeLeafPaths<Shape[K], Index>}`
+          : UnwrapSchema<Shape[K]> extends z.ZodArray<infer El>
+            ? UnwrapSchema<El> extends z.ZodObject<infer _ElChild>
+              ? `${K}[${Index}].${ShapeLeafPaths<El, Index>}`
+              : K
+            : K
+      }[keyof Shape & string]
+    : never
+
+type SchemaPathValue<S, P extends string>
+  = UnwrapSchema<S> extends z.ZodObject<infer Shape>
+    ? P extends `${infer Head}[${number}].${infer Rest}`
+      ? Head extends keyof Shape
+        ? UnwrapSchema<Shape[Head]> extends z.ZodArray<infer El>
+          ? SchemaPathValue<El, Rest>
+          : never
+        : never
+      : P extends `${infer Head}.${infer Rest}`
+        ? Head extends keyof Shape
+          ? SchemaPathValue<Shape[Head], Rest>
+          : never
+        : P extends keyof Shape
+          ? Shape[P] extends z.ZodType
+            ? Exclude<z.infer<Shape[P]>, undefined>
+            : never
+          : never
+    : never
+
+/** Bracket-normalized consumed leaf path keys derived from `StatusTreeSchema`. */
+export type NormalizedConsumedPath = ShapeLeafPaths<typeof StatusTreeSchema, ''>
+
+/** Concrete consumed leaf paths (with numeric array indices) derived from `StatusTreeSchema`. */
+export type ConsumedLeafPath = ShapeLeafPaths<typeof StatusTreeSchema, number>
+
+/** Consumed fields on an element of `RemoteZoneInfo`. */
+export type ZoneField = ShapeLeafPaths<typeof ZoneInfoSchema, number>
+
+/** Consumed fields on an element of `AirconSystem.Peripherals`. */
+export type PeripheralField = ShapeLeafPaths<typeof PeripheralSchema, number>
+
+/** Consumed fields on an element of `AirconSystem.Sensors`. */
+export type BusSensorField = ShapeLeafPaths<typeof BusSensorSchema, number>
+
+/** Consumed container paths read directly by capability/sensor resolvers. */
+export type ConsumedSubtreePath
+  = | 'NV_Limits.UserSetpoint_oC'
+    | 'UserAirconSettings.ModeSupport'
+    | 'AirconSystem.Peripherals'
+    | 'AirconSystem.Sensors'
+    | 'RemoteZoneInfo'
+
+/** Every path the plugin is allowed to read from `NeoState`. Unconsumed or misspelled paths fail typecheck. */
+export type ConsumedPath = ConsumedLeafPath | ConsumedSubtreePath
+
+/** Resolved non-undefined runtime value type for a consumed path `P`. */
+export type ConsumedPathValue<P extends ConsumedPath> = SchemaPathValue<typeof StatusTreeSchema, P>
+
+/**
+ * Typed catalog of all static consumed paths and consumed subtrees. Every value is verified
+ * at compile time against `ConsumedPath` derived from `StatusTreeSchema`.
+ */
+export const NEO_PATHS = {
+  user: {
+    isOn: 'UserAirconSettings.isOn',
+    mode: 'UserAirconSettings.Mode',
+    fanMode: 'UserAirconSettings.FanMode',
+    awayMode: 'UserAirconSettings.AwayMode',
+    quietMode: 'UserAirconSettings.QuietMode',
+    enabledZones: 'UserAirconSettings.EnabledZones',
+    coolSetpoint: 'UserAirconSettings.TemperatureSetpoint_Cool_oC',
+    heatSetpoint: 'UserAirconSettings.TemperatureSetpoint_Heat_oC',
+    zoneVariance: 'UserAirconSettings.ZoneTemperatureSetpointVariance_oC',
+    afterHoursEnabled: 'UserAirconSettings.AfterHours.Enabled',
+    afterHoursDuration: 'UserAirconSettings.AfterHours.Duration',
+    turboSupported: 'UserAirconSettings.TurboMode.Supported',
+    turboEnabled: 'UserAirconSettings.TurboMode.Enabled',
+    vftSupported: 'UserAirconSettings.VFT.Supported',
+    quietModeEnabled: 'UserAirconSettings.QuietModeEnabled',
+    modeSupport: 'UserAirconSettings.ModeSupport',
+    modeSupportCool: 'UserAirconSettings.ModeSupport.Cool',
+    modeSupportHeat: 'UserAirconSettings.ModeSupport.Heat',
+    modeSupportAuto: 'UserAirconSettings.ModeSupport.Auto',
+    modeSupportFan: 'UserAirconSettings.ModeSupport.Fan',
+    modeSupportDry: 'UserAirconSettings.ModeSupport.Dry',
+  },
+  system: {
+    masterWcModel: 'AirconSystem.MasterWCModel',
+    indoorModelNumber: 'AirconSystem.IndoorUnit.NV_ModelNumber',
+    supportedFanModes: 'AirconSystem.IndoorUnit.NV_SupportedFanModes',
+    autoFanEnabled: 'AirconSystem.IndoorUnit.NV_AutoFanEnabled',
+    outdoorFamily: 'AirconSystem.OutdoorUnit.Family',
+    outdoorCapacityKw: 'AirconSystem.OutdoorUnit.Capacity_kW',
+    peripherals: 'AirconSystem.Peripherals',
+    sensors: 'AirconSystem.Sensors',
+  },
+  alerts: {
+    cleanFilter: 'Alerts.CleanFilter',
+  },
+  limits: {
+    userSetpoint: 'NV_Limits.UserSetpoint_oC',
+    coolMin: 'NV_Limits.UserSetpoint_oC.setCool_Min',
+    coolMax: 'NV_Limits.UserSetpoint_oC.setCool_Max',
+    heatMin: 'NV_Limits.UserSetpoint_oC.setHeat_Min',
+    heatMax: 'NV_Limits.UserSetpoint_oC.setHeat_Max',
+    varianceAboveMasterCool: 'NV_Limits.UserSetpoint_oC.VarianceAboveMasterCool',
+    varianceBelowMasterCool: 'NV_Limits.UserSetpoint_oC.VarianceBelowMasterCool',
+    varianceAboveMasterHeat: 'NV_Limits.UserSetpoint_oC.VarianceAboveMasterHeat',
+    varianceBelowMasterHeat: 'NV_Limits.UserSetpoint_oC.VarianceBelowMasterHeat',
+  },
+  master: {
+    liveTemp: 'MasterInfo.LiveTemp_oC',
+    liveHumidity: 'MasterInfo.LiveHumidity_pc',
+    liveOutdoorTemp: 'MasterInfo.LiveOutdoorTemp_oC',
+  },
+  live: {
+    compressorMode: 'LiveAircon.CompressorMode',
+    amRunningFan: 'LiveAircon.AmRunningFan',
+    outdoorAmbientSensErr: 'LiveAircon.OutdoorUnit.AmbientSensErr',
+  },
+  zones: 'RemoteZoneInfo',
+} as const satisfies Record<string, ConsumedPath | Record<string, ConsumedPath>>
+
+function assertNonNegativeInt(index: number, label: string): void {
+  if (!Number.isInteger(index) || index < 0)
+    throw new RangeError(`${label} must be a non-negative integer, got ${index}`)
+}
+
+export function zonePath<F extends ZoneField>(zoneIndex: number, field: F): `RemoteZoneInfo[${number}].${F}` {
+  assertNonNegativeInt(zoneIndex, 'zoneIndex')
+  return `RemoteZoneInfo[${zoneIndex}].${field}`
+}
+
+export function peripheralPath<F extends PeripheralField>(index: number, field: F): `AirconSystem.Peripherals[${number}].${F}` {
+  assertNonNegativeInt(index, 'peripheralIndex')
+  return `AirconSystem.Peripherals[${index}].${field}`
+}
+
+export function busSensorPath<F extends BusSensorField>(index: number, field: F): `AirconSystem.Sensors[${number}].${F}` {
+  assertNonNegativeInt(index, 'sensorIndex')
+  return `AirconSystem.Sensors[${index}].${field}`
 }
 
 export type DeltaValidation
@@ -340,11 +464,14 @@ export type DeltaValidation
     /** Path is allowlisted but the value doesn't fit its expected type — a real problem. */
     | { ok: false, kind: 'invalid-value', reason: string }
 
-const ALLOWED_DELTA_KEYS = Object.keys(ALLOWED_DELTA_PATHS)
+/** Readonly list of every normalized leaf path registered in `StatusTreeSchema`. */
+export const CONSUMED_LEAF_PATHS: readonly NormalizedConsumedPath[] = Object.freeze(
+  Object.keys(ALLOWED_DELTA_PATHS) as NormalizedConsumedPath[],
+)
 
 /**
  * True when `path` (after bracket-index normalization) is a strict ancestor of at least one
- * consumed path in `ALLOWED_DELTA_PATHS`. That is, an allowlisted path starts with the
+ * consumed path derived from `StatusTreeSchema`. That is, an allowlisted path starts with the
  * normalized `path` immediately followed by `.` or `[`.
  *
  * Used by `NeoMqtt.handleMessage()` to distinguish an ignored object-valued entry on an
@@ -356,7 +483,7 @@ export function isConsumedAncestorPath(path: string): boolean {
   const normalized = normalizeDeltaPath(path)
   if (!normalized)
     return false
-  return ALLOWED_DELTA_KEYS.some((allowed) => {
+  return CONSUMED_LEAF_PATHS.some((allowed) => {
     if (!allowed.startsWith(normalized) || allowed.length <= normalized.length)
       return false
     const nextChar = allowed[normalized.length]
@@ -434,15 +561,6 @@ export const AcSystemsSchema = z.looseObject({
       description: z.string().optional(),
     })),
   }),
-})
-
-export const DeviceCodeSchema = z.looseObject({
-  device_code: z.string(),
-  user_code: z.string(),
-  verification_uri: z.string(),
-  verification_uri_complete: z.string().optional(),
-  interval: z.number().int().positive().default(5),
-  expires_in: z.number().int().positive().default(1800),
 })
 
 /** Refresh does NOT return a new refresh_token, so it is optional. */

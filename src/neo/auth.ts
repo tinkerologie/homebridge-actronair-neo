@@ -1,5 +1,5 @@
 import type { Logging } from 'homebridge'
-import { DeviceCodeSchema, TokenSchema } from './schemas.js'
+import { TokenSchema } from './schemas.js'
 
 /** Renew this far ahead of expiry so no request ever races an expiring token. */
 const RENEW_MARGIN_MS = 15 * 60 * 1000
@@ -60,46 +60,6 @@ export class NeoAuth {
     return { status: res.status, json }
   }
 
-  /** Step 1 of the device-code flow. The Neo cloud takes only client_id + scope here. */
-  async requestDeviceCode() {
-    const { status, json } = await this.postForm({
-      client_id: this.opts.clientId,
-      scope: 'read write',
-    })
-    if (status !== 200)
-      throw new Error(`Failed to request device code (HTTP ${status})`)
-    return DeviceCodeSchema.parse(json)
-  }
-
-  /** Step 2: poll until the user approves, or the deadline passes. */
-  async pollForToken(
-    deviceCode: string,
-    { intervalSeconds = 5, timeoutSeconds = 600 }: { intervalSeconds?: number, timeoutSeconds?: number } = {},
-  ) {
-    let interval = intervalSeconds
-    const deadline = Date.now() + timeoutSeconds * 1000
-
-    while (Date.now() < deadline) {
-      const { status, json } = await this.postForm({
-        client_id: this.opts.clientId,
-        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
-        device_code: deviceCode,
-      })
-
-      if (status === 200)
-        return TokenSchema.parse(json)
-
-      const error = (json as { error?: string }).error
-      if (error === 'slow_down')
-        interval += 5
-      else if (error !== 'authorization_pending')
-        throw new Error(`Authorisation failed: ${error ?? `HTTP ${status}`}`)
-
-      await new Promise(r => setTimeout(r, interval * 1000))
-    }
-    throw new Error('Timed out waiting for account authorisation')
-  }
-
   /**
    * Current access token, minting or renewing as needed. Concurrent callers share one
    * in-flight refresh rather than stampeding the token endpoint.
@@ -114,7 +74,7 @@ export class NeoAuth {
     return this.inFlight
   }
 
-  /** Force the next getAccessToken() to mint a fresh token (used after a 401). */
+  /** Force the next getAccessToken() to mint a fresh token (used after a REST 401 or MQTT auth rejection). */
   invalidate(): void {
     this.accessToken = undefined
     this.expiresAt = 0
@@ -130,8 +90,12 @@ export class NeoAuth {
       client_id: this.opts.clientId,
     })
 
-    if (status === 400 || status === 401)
-      throw new NeoAuthRevokedError((json as { error?: string }).error ?? `HTTP ${status}`)
+    if (status === 400 || status === 401) {
+      const oauthError = typeof json === 'object' && json !== null && typeof (json as { error?: unknown }).error === 'string'
+        ? (json as { error: string }).error
+        : undefined
+      throw new NeoAuthRevokedError(oauthError ?? `HTTP ${status}`)
+    }
     if (status !== 200)
       throw new Error(`Token refresh failed (HTTP ${status})`)
 

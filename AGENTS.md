@@ -87,44 +87,75 @@ A Homebridge dynamic platform plugin for ActronAir Neo HVAC, talking to the Neo 
 
 1. **`src/index.ts`** registers `ActronAirNeoPlatform` (from `src/platform.ts`) under the
    `ActronAirNeo` platform name (`src/settings.ts`).
-2. **`src/platform.ts`** — parses config (`src/config.ts`, Zod), discovers the account's
-   system and zones, builds/updates/removes accessories, and owns the single poll loop.
-3. **`src/neo/`** — the API layer: `auth.ts` (OAuth2), `rest.ts` (HTTP + retry), `state.ts`
-   (`NeoState`, the authoritative state tree), `paths.ts` (dotted/bracketed path get/set),
-   `commands.ts` (`CommandQueue`, debounce + serialise outgoing commands), `debouncer.ts`
-   (generic keyed trailing-edge debounce), `schemas.ts` (Zod validation for every API
-   response), `types.ts` (enums: `PowerState`, `ClimateMode`, `FanMode`, `NeoCommand`,
-   `CommandResult`), `mqtt.ts` (`NeoMqtt`, the push transport — see mechanism 8 below),
+2. **`src/platform.ts`** — thin composition root: parses config (`src/config.ts`, Zod), wires
+   `NeoSession`, `HapBridge`, and `MatterBridge`, maps discovery results (`src/discovered.ts`)
+   into bridge syncs, skips cloud session startup when both bridged HAP and bridged Matter are
+   disabled or externals-only, and tears down all three on `shutdown`.
+3. **`src/neo/`** — the cloud and domain layer: `session.ts` (`NeoSession`, owning OAuth2, REST,
+   MQTT push overlay, candidate system discovery, adaptive single-timer polling, single-owner
+   `cloudConnected` transitions, single-hook `EnabledZones` sync, and unified idempotent `close()`),
+   `controller.ts` (`NeoHvacController`, the in-process HVAC domain controller centralising reads,
+   writes, Setpoint Variance Master nudging, capability/sensor lookups, and typed `NeoControlError`
+   failures shared by HAP and Matter), `auth.ts` (OAuth2), `rest.ts` (HTTP + retry + `close()`),
+   `state.ts` (`NeoState`, the authoritative state tree with typed `read()`), `paths.ts`
+   (dotted/bracketed path get/set), `commands.ts` (`CommandQueue`, debounce + serialise outgoing
+   commands), `debouncer.ts` (generic keyed trailing-edge debounce), `schemas.ts` (Zod validation
+   plus the unified consumed-field registry `NEO_PATHS` / `CONSUMED_LEAF_PATHS` /
+   `validateDeltaValue()` / `isConsumedAncestorPath()` derived from `StatusTreeSchema`),
+   `capabilities.ts`, `sensors.ts`, `types.ts` (enums: `PowerState`, `ClimateMode`, `FanMode`,
+   `NeoCommand`, `CommandResult`), `mqtt.ts` (`NeoMqtt`, the push transport — see mechanism 8 below),
    `certs.ts` (the MQTT broker's missing TLS intermediate).
-4. **`src/accessories/`** — HAP bindings: `master.ts` (`MasterAccessory`, one Heater/Cooler
-   + humidity sensor + a Fanv2 for fan-only mode — see mechanism 9 below), `zone.ts` (`ZoneAccessory`, a Switch or, with `zonesAsHeaterCoolers`,
-   its own Heater/Cooler + humidity + battery), `modeSwitch.ts` (`ModeSwitchAccessory`,
-   shared by away/quiet/continuous-fan). All three read `platform.state` and write through
-   `platform.commands`; none touch `NeoRest` directly.
-5. **`src/matter/`** — Matter bindings, built only when the bridge enables Matter.
+4. **`src/accessories/`** — HAP bridge and bindings: `bridge.ts` (`HapBridge`, symmetric with
+   `MatterBridge`, owning Homebridge 2.5+ bridged HAP transport guards, cached accessory tracking,
+   legacy zone UUID migration, stale service-name reconciliation, disposal-after-init wrapper
+   replacement, and teardown), `heaterCooler.ts` (shared HAP HeaterCooler bounds, clamping, mode
+   support, and operating-state helpers used by Master and Zone), `master.ts` (`MasterAccessory`,
+   one Heater/Cooler + humidity sensor + filter maintenance + a Fanv2 for fan-only mode — see
+   mechanism 9 below), `zone.ts` (`ZoneAccessory`, a Switch or, with `zonesAsHeaterCoolers`, its
+   own Heater/Cooler + humidity + battery), `modeSwitch.ts` (`ModeSwitchAccessory`, shared by
+   away/quiet/continuous-fan/turbo), `afterHours.ts` (`AfterHoursAccessory`), `outdoorTemp.ts`
+   (`OutdoorTempAccessory`), `types.ts` (`HapAccessoryContext`, `HapBinding`, `runHapControl`).
+   Accessories talk to `NeoHvacController` / `NeoState`; none touch `NeoRest` directly.
+5. **`src/matter/`** — Matter bridge and bindings: `bridge.ts` (`MatterBridge`, honouring
+   Homebridge 2.5+ bridged Matter transport guards, single-session registration tracking, deferred
+   binding/cache commits, atomic thermostat limit push, and teardown), `master.ts`, `zone.ts`,
+   `switches.ts`, `sensors.ts`, `valve.ts`, `thermostat.ts`, `types.ts` (dynamic
+   `api.matter.clusterNames`/`types`/`status` lookups with Homebridge 2.0–2.4 fallbacks and zero
+   runtime `homebridge` imports).
 6. **`homebridge-ui/`** — the custom settings page. `server.js` runs the OAuth2 device-code
    flow server-side (`/device-code`, `/poll-token`, `/session`, `/account`); `public/index.html`
    is the browser side that polls it and shows linked-account status.
 
-`actron_api_documentation.md` documents the upstream cloud API.
+`GLOSSARY.md` defines the canonical domain language (`Master`, `Zone`, `Setpoint Variance`,
+`Continuous Mode`, `After-Hours`), and `actron_api_documentation.md` documents the upstream cloud
+API.
 
 ### Mechanisms that are easy to break without knowing why they exist
 
-1. **One platform-owned poll loop; accessories are event-driven, not timer-driven.**
-   `platform.ts#startPolling` self-reschedules a single `setTimeout` (`poll()`) rather than a
-   fixed `setInterval`, so the interval itself can widen/narrow between ticks (see mechanism
-   8 — MQTT push health). Accessories subscribe to `NeoState.onChange`, updating only the
-   HomeKit characteristics whose backing path is in the changed set (or `'*'` on a full
-   replace). Polling and pushing blindly on every tick causes spurious HomeKit
-   "characteristic value ignored" warnings when nothing actually changed, which is why
-   updates are scoped to the paths that moved. Each HAP wrapper owns its state unsubscribe
-   closure and exposes `dispose()`; the platform releases it after a replacement initializes, on removal,
-   and on shutdown. Discovery must recheck shutdown after awaits before creating resources
-   or registering accessories. Matter tracking is removed only after its API call succeeds.
+1. **One session-owned poll loop; accessories are event-driven, not timer-driven.**
+   `NeoSession` (`src/neo/session.ts#schedulePoll`) self-reschedules a single `setTimeout`
+   (`poll()`) rather than a fixed `setInterval`, so the interval itself can widen/narrow between
+   ticks (see mechanism 8 — MQTT push health). Accessories subscribe to `NeoState.onChange`,
+   updating only the HomeKit characteristics or Matter clusters whose backing path is in the
+   changed set (or `'*'` on a full replace). Polling and pushing blindly on every tick causes
+   spurious HomeKit "characteristic value ignored" warnings when nothing actually changed, which
+   is why updates are scoped to the paths that moved. Both `HapBridge` (`isBridgedHapSupported()`
+   checking `isHapEnabled()` and `isHapExternalsOnly()`) and `MatterBridge`
+   (`isBridgedMatterSupported()` checking `isMatterAvailable()`, `isMatterEnabled()`,
+   `isMatterExternalsOnly()`, and `api.matter`) honour Homebridge 2.5/2.6 transport guards so
+   disabled or externals-only bridges skip bridged orchestration without touching cached
+   accessories (and `ActronAirNeoPlatform` skips starting `NeoSession` when neither bridged
+   transport is active). Each HAP wrapper owns its state unsubscribe closure and exposes
+   `dispose()`; `HapBridge` releases it after a replacement initializes, on removal, and on
+   shutdown. Discovery must recheck shutdown (`NeoSession.isClosed` / `MatterBridge` disposal)
+   after awaits before creating resources or registering accessories. `MatterBridge` defers
+   committing `bindings` and cached accessory updates until after `registerPlatformAccessories()`
+   / `updatePlatformAccessories()` resolves, and removes stale tracking only after
+   `unregisterPlatformAccessories()` succeeds.
    Homebridge restores cached Matter endpoints with stub handlers and their cached cluster
    values. Only `registerPlatformAccessories()` attaches the plugin's handlers, and
    `updatePlatformAccessories()` only merges metadata. So each cached Matter accessory is
-   re-registered once per session (`matterRegistered` in `platform.ts`), and its live state is
+   re-registered once per session (`registered` in `MatterBridge`), and its live state is
    pushed straight after, because `NeoState` already holds it and later polls see no diff.
    Homebridge also never applies a re-registered or updated accessory's `clusters` to a reused
    endpoint. That has two consequences:
@@ -172,21 +203,26 @@ A Homebridge dynamic platform plugin for ActronAir Neo HVAC, talking to the Neo 
      command overwrite the first's intent. `syncEnabledZones()` deliberately skips
      reconciling from a status poll while a zone toggle is still pending.
 
-4. **Zod strategy: validate what you consume, pass the rest through (`src/neo/schemas.ts`).**
+4. **Zod strategy and unified consumed-field registry (`src/neo/schemas.ts`).**
    Every schema is `z.looseObject`, listing only the fields the plugin actually reads —
    unknown upstream fields pass through untouched instead of failing validation. Numeric
    fields the API sometimes returns as strings (`ConnectionDetailsSchema.Port`, the
-   `NV_Limits` setpoint/variance fields) use `z.coerce.number()`. This coercion is
-   deliberate, not laziness: without it, one bad field fails the whole status parse and
-   freezes every accessory on stale cached state until the next successful poll.
+   `NV_Limits` setpoint/variance fields) use `z.coerce.number()` (with absent-numeric sentinels
+   `"NA"`, `null`, `""` mapped to `undefined`). This coercion is deliberate, not laziness:
+   without it, one bad field fails the whole status parse and freezes every accessory on stale
+   cached state until the next successful poll. `schemas.ts` also derives the unified
+   consumed-field registry (`NEO_PATHS`, `ConsumedPath`, `CONSUMED_LEAF_PATHS`,
+   `validateDeltaValue()`, `isConsumedAncestorPath()`) directly from `StatusTreeSchema`, so
+   REST snapshot parsing, typed `NeoState.read()`, and MQTT delta validation share a single
+   source of truth and cannot drift.
 
-5. **Never unregister accessories on a failed discovery.** `platform.ts#discoverDevices`
-   only calls `unregisterPlatformAccessories` inside `syncAccessories()`, which only runs
-   after a discovery that genuinely succeeded (system found, status fetched) and then
-   determined a device is genuinely gone. A caught error during discovery logs, keeps the
-   existing accessories untouched, and just restarts the poll loop to retry later. Getting
-   this backwards wipes the user's HomeKit rooms and automations, and that's unrecoverable
-   for them.
+5. **Never unregister accessories on a failed discovery.** `NeoSession#discover` only invokes
+   `onDiscovered` (which runs `HapBridge.sync()` and `MatterBridge.sync()`) after a discovery
+   that genuinely succeeded (system found, status fetched); only those bridge syncs call
+   `unregisterPlatformAccessories` for devices genuinely absent from the latest discovery. A
+   caught error during discovery logs, keeps the existing accessories untouched, and schedules
+   the poll loop to retry later. Getting this backwards wipes the user's HomeKit and Matter
+   rooms and automations, and that's unrecoverable for them.
 
 6. **Zone setpoint limits come from what the device reports**, never a hardcoded band.
    Absolute bounds come from `NV_Limits.UserSetpoint_oC`. The band around the master comes
@@ -212,9 +248,10 @@ A Homebridge dynamic platform plugin for ActronAir Neo HVAC, talking to the Neo 
 8. **MQTT push (`src/neo/mqtt.ts`) overlays the REST poll loop, it never replaces it.**
    Every failure — broker discovery, TLS, a rejected CONNACK, a malformed payload, a lost
    connection — is caught, logged and backed off (0.5s → ×2 → 60s cap, reset on a successful
-   connect), never thrown. `platform.ts` widens its poll interval to a 5-minute safety-net
-   cadence while `NeoMqtt.healthy` and snaps back to `refreshInterval` the instant it isn't,
-   driven by `NeoMqtt`'s `onHealthChange` callback rather than waiting for the next poll tick.
+   connect), never thrown. `NeoSession` (`src/neo/session.ts`) widens its poll interval to a
+   5-minute safety-net cadence (`PUSH_HEALTHY_POLL_MS`) while `NeoMqtt.healthy` and snaps back
+   to `refreshInterval` the instant it isn't, driven by `NeoMqtt`'s `onHealthChange` callback
+   rather than waiting for the next poll tick.
    On every connect it publishes `getAll` to `.../app/cmd`, as the Neo app does, and the
    full-status answer refreshes state. A REST resync stays the guarantee: it runs at once if
    the publish fails, or after 15s if no full status arrived. Don't drop the fallback, or a
@@ -243,7 +280,8 @@ A Homebridge dynamic platform plugin for ActronAir Neo HVAC, talking to the Neo 
    same constructor set from `ModeSupport` — HAP rejects it outright, which is why it filters
    through `climateTargets` instead of trusting the device's `Mode` string. `deriveModeSupport()`
    reports the device honestly, per field, including a unit that claims no cool/heat/auto at all;
-   HAP's "validValues can't be empty" compromise deliberately lives in the accessory (with a
+   HAP's "validValues can't be empty" compromise deliberately lives in the HAP HeaterCooler
+   helper (`resolveAllowedHapClimateModes()` in `src/accessories/heaterCooler.ts`, with a
    warning) rather than being smuggled into the capability, where every other consumer would
    then believe in modes the hardware rejects. Fanv2's `Active`
    off-write powers the *system* down, because in fan-only mode the fan is the system running;
@@ -258,8 +296,9 @@ A Homebridge dynamic platform plugin for ActronAir Neo HVAC, talking to the Neo 
    on every restart. Checking for an empty value rather than "is the service new" is what also
    gives a service cached from before this existed a name at all. `nameSubService()` applies all of
    that to every service needing its own name (the fan, the filter), and the suffixes it uses are
-   exported as `MASTER_SERVICE_NAME_SUFFIXES` so `platform.ts`'s stale-name reconcile can exempt
-   exactly those and nothing else — a prefix test there would re-exempt genuinely stale names.
+   exported as `MASTER_SERVICE_NAME_SUFFIXES` so `HapBridge`'s (`src/accessories/bridge.ts`)
+   stale-name reconcile can exempt exactly those and nothing else — a prefix test there would
+   re-exempt genuinely stale names.
    Dry mode has no equivalent yet — no unit seen reports `ModeSupport.Dry`.
 
 10. **`StatusActive`/`StatusFault` belong on sensor services only, and mean what HAP says.** Every

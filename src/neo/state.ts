@@ -1,4 +1,4 @@
-import type { StatusTree } from './schemas.js'
+import type { ConsumedPath, ConsumedPathValue, StatusTree } from './schemas.js'
 import { getPath, setPath } from './paths.js'
 import { validateDeltaValue } from './schemas.js'
 
@@ -63,9 +63,18 @@ export class NeoState {
     return this.tree
   }
 
-  get<T = unknown>(path: string): T | undefined {
+  /** Strictly typed lookup constrained to consumed paths derived from `StatusTreeSchema`. */
+  read<P extends ConsumedPath>(path: P): ConsumedPathValue<P> | undefined {
     return this.tree
-      ? getPath<T>(this.tree, path)
+      ? getPath<ConsumedPathValue<P>>(this.tree, path)
+      : undefined
+  }
+
+  get<P extends ConsumedPath>(path: P): ConsumedPathValue<P> | undefined
+  get<T = unknown>(path: string): T | undefined
+  get(path: string): unknown {
+    return this.tree
+      ? getPath(this.tree, path)
       : undefined
   }
 
@@ -175,6 +184,11 @@ function equal(a: unknown, b: unknown): boolean {
     return true
   if (Array.isArray(a) && Array.isArray(b))
     return a.length === b.length && a.every((v, i) => equal(v, b[i]))
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const keysA = Object.keys(a)
+    const keysB = Object.keys(b)
+    return keysA.length === keysB.length && keysA.every(k => Object.hasOwn(b, k) && equal(a[k], b[k]))
+  }
   return false
 }
 

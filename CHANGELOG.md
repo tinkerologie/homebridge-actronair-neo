@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-22
+
+### Added
+
+- Added `GLOSSARY.md` defining canonical ActronAir Neo domain terms (Master, Zone, Setpoint Variance, Continuous Mode, After-Hours). (#67)
+
+### Changed
+
+- Verified full compatibility with Homebridge 2.6.0 (`@homebridge/hap-nodejs` 2.4.0, `matter.js` 0.18.2) and `@homebridge/plugin-ui-utils` 2.3.1, with zero deprecated symbol usages and zero HomeKit 2.6 characteristic-declaration warnings. (#71)
+- Extracted bridged HomeKit (HAP) accessory tracking, legacy zone UUID migration, accessory name sanitisation, stale service-name reconciliation (keeping Master sub-service name suffixes private to HomeKit), and disposal-after-init wrapper lifecycle into a deep `HapBridge` module (`src/accessories/bridge.ts`) symmetric with `MatterBridge`, consolidated duplicated HomeKit `HeaterCooler` characteristic mapping into `src/accessories/heaterCooler.ts`, deleted the shallow `disposable.ts` and `controlError.ts` modules into `src/accessories/types.ts`, and narrowed every HomeKit and Matter adapter to a protocol-scoped context interface and neutral `Discovered` descriptor (`src/discovered.ts`) with zero circular imports of `platform.ts`. Bridged HAP sync now honours Homebridge 2.5+ `isHapEnabled()` and `isHapExternalsOnly()` guards without unregistering cached accessories when disabled. (#70)
+- Extracted ActronAir cloud discovery, adaptive single-timer REST polling, MQTT push overlay, single-owner `cloudConnected` transitions, single-hook `EnabledZones` queue reconciliation, HVAC controller wiring, and unified idempotent teardown into a deep `NeoSession` module (`src/neo/session.ts`) with clean HTTP fetch and MQTT connect adapter injection, removing `injectForTest()` and definite-assignment assertions from `ActronAirNeoPlatform`. When Homebridge 2.5+ reports both bridged HAP and bridged Matter disabled or externals-only, the platform logs once at info level and skips starting the cloud session without touching cached accessories. (#69)
+- Extracted bridged Matter accessory tracking, single-session cache restoration, atomic thermostat limit-plus-setpoint state pushes, state-change subscriptions, and device dispatch into a deep `MatterBridge` module (`src/matter/bridge.ts`), deleting the shallow `src/matter/mapping.ts` router and passing cached accessories explicitly into Zone builders. Bridged Matter orchestration now honours Homebridge 2.5+ `isMatterExternalsOnly()` guards without unregistering cached accessories when disabled, and resolves cluster names and enum types safely through `api.matter` with zero runtime `homebridge` imports. (#68)
+- Introduced a shared `NeoHvacController` and typed `NeoControlError` for Master, Fan, Mode Switches (Away, Quiet, Continuous Mode, Turbo), After-Hours, and Zones across HomeKit and Matter, removing the legacy per-protocol command-result assertion helpers. HomeKit adapters translate control errors to HAP service communication failures and Matter adapters translate them to Homebridge 2.5+ `api.matter.status` protocol status errors (falling back safely to standard errors on Homebridge 2.0–2.4). (#67, #73)
+- Removed the unused OAuth2 device-code flow and schema from runtime authentication (`NeoAuth`), leaving the Homebridge settings UI server as the sole owner of interactive account linking. (#66)
+- Raised the declared Node.js 22 engine floor to `^22.12.0 || ^24 || ^26` to match Homebridge 2.5/2.6's runtime requirement. (#72)
+- Consolidated the HomeKit accessory test harnesses into a shared fake HAP test adapter and removed all remaining runtime value imports from `homebridge` in the test suite. (#72)
+
+### Fixed
+
+- Deferred Matter binding and cached accessory commits until after `registerPlatformAccessories()` and `updatePlatformAccessories()` resolve so mid-registration MQTT pushes cannot target unregistered endpoints and failed updates never leave stale limit caches, and narrowed Matter zone state-change matching to avoid redundant cross-zone updates. (#71)
+- Treated zero bounds in asymmetric `NV_Limits` variance configurations as unconstrained rather than clamping at the Master setpoint. (#71)
+- Resolved Matter Zone behavioural drifts against HomeKit: switch-mode Matter zones now reflect damper enablement (`EnabledZones`) directly even when the Master unit is powered off (while thermostat-mode zones still report Off when Master is off), removed the unconsumed `ZonePosition` fallback from Matter zone state reads, and zone setpoint writes in both HomeKit and Matter now evaluate live device setpoint bounds and device-reported Setpoint Variance at write time (while Matter continues clamping cluster updates to its registered limits). (#73)
+- Unified ActronAir status snapshot schemas and MQTT `status-change` delta validation under a single consumed-field registry with exported typed state paths. Identifier and string fields now apply identical validation across REST and MQTT (rejecting `null` values for REST resync instead of coercing them to literal `"null"` strings), live `UserAirconSettings.ModeSupport` MQTT deltas are now validated and applied, and three unread status fields (`MasterInfo.ControlAllZones`, `LiveAircon.CompressorChasingTemperature`, `LiveAircon.CompressorLiveTemperature`) are no longer validated while unknown upstream fields still pass through untouched. (#65)
+
+### Security
+
+- Updated transitive dependencies (including `ws`) to resolve `npm audit` vulnerabilities (0 vulnerabilities remaining). (#71)
+
 ## [1.3.4] - 2026-11-25
 
 ### Fixed

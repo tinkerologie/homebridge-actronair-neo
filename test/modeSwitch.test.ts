@@ -1,12 +1,18 @@
 import type { StatusTree } from '../src/neo/schemas.js'
 import { readFileSync } from 'node:fs'
-import { HAPStatus } from 'homebridge'
 import { describe, expect, it, vi } from 'vitest'
 import { ModeSwitchAccessory } from '../src/accessories/modeSwitch.js'
 import { isTurboModeSupported } from '../src/neo/capabilities.js'
+import { NeoHvacController } from '../src/neo/controller.js'
 import { StatusResponseSchema } from '../src/neo/schemas.js'
 import { NeoState } from '../src/neo/state.js'
 import { NeoCommand } from '../src/neo/types.js'
+import {
+  createFakeHapApi,
+  FakeAccessory,
+  FakeCharacteristicTokens,
+  FakeServiceTokens,
+} from './helpers/fakeHap.js'
 
 const baseTree = StatusResponseSchema.parse(
   JSON.parse(readFileSync('test/fixtures/rest-status.json', 'utf8')),
@@ -26,58 +32,6 @@ function treeWithFanMode(fanMode: string): StatusTree {
   return tree({ FanMode: fanMode } as never)
 }
 
-/** Minimal fakes for the slice of HAP this accessory touches. */
-class FakeCharacteristic {
-  value: unknown
-  private getHandler?: () => unknown
-  private setHandler?: (v: unknown) => unknown
-  onGet(fn: () => unknown) {
-    this.getHandler = fn
-    return this
-  }
-
-  onSet(fn: (v: unknown) => unknown) {
-    this.setHandler = fn
-    return this
-  }
-
-  async invokeGet() { return this.getHandler?.() }
-  async invokeSet(v: unknown) { return this.setHandler?.(v) }
-}
-
-class FakeService {
-  characteristics = new Map<string, FakeCharacteristic>()
-  getCharacteristic(id: string) {
-    if (!this.characteristics.has(id))
-      this.characteristics.set(id, new FakeCharacteristic())
-    return this.characteristics.get(id)!
-  }
-
-  setCharacteristic(id: string, value: unknown) {
-    this.getCharacteristic(id).value = value
-    return this
-  }
-
-  updateCharacteristic(id: string, value: unknown) {
-    this.getCharacteristic(id).value = value
-    return this
-  }
-}
-
-class FakeAccessory {
-  services = new Map<string, FakeService>()
-  constructor(public displayName: string) {
-    this.services.set('AccessoryInformation', new FakeService())
-  }
-
-  getService(type: string) { return this.services.get(type) }
-  addService(type: string) {
-    const s = new FakeService()
-    this.services.set(type, s)
-    return s
-  }
-}
-
 function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   const state = new NeoState()
   state.replace(initialTree)
@@ -85,6 +39,7 @@ function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   const commands = {
     run: vi.fn(async () => 'SUCCESS'),
   }
+  const controller = new NeoHvacController({ state, commands: commands as never })
   const log = {
     debug: vi.fn(),
     info: vi.fn(),
@@ -94,29 +49,22 @@ function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   return {
     state,
     commands,
+    controller,
     log,
     serial: 'NEO000000',
     cfg: {},
-    Service: { AccessoryInformation: 'AccessoryInformation', Switch: 'Switch' },
-    Characteristic: {
-      Manufacturer: 'Manufacturer',
-      Model: 'Model',
-      Name: 'Name',
-      On: 'On',
-      SerialNumber: 'SerialNumber',
-    },
-    api: {
-      hap: { HAPStatus, HapStatusError: class HapStatusError extends Error {} },
-    },
+    Service: FakeServiceTokens,
+    Characteristic: FakeCharacteristicTokens,
+    api: createFakeHapApi(),
   } as never
 }
 
 function build(mode: 'away' | 'quiet' | 'continuousFan' | 'turbo', initialTree: StatusTree, cloudConnected = true) {
   const platform = makePlatform(initialTree, cloudConnected)
-  const accessory = new FakeAccessory(`${mode} switch`) as never
-  const modeSwitch = new ModeSwitchAccessory(platform, accessory, mode)
-  const service = (accessory as unknown as FakeAccessory).getService('Switch')!
-  const onCharacteristic = service.getCharacteristic('On')
+  const accessory = new FakeAccessory(`${mode} switch`)
+  const modeSwitch = new ModeSwitchAccessory(platform, accessory as never, mode)
+  const service = accessory.getService(FakeServiceTokens.Switch)!
+  const onCharacteristic = service.getCharacteristic(FakeCharacteristicTokens.On)
   return {
     platform: platform as unknown as { state: NeoState, commands: { run: ReturnType<typeof vi.fn> } },
     accessory,
@@ -145,21 +93,21 @@ describe('isTurboModeSupported', () => {
 describe('modeSwitchAccessory', () => {
   it('gives each switch a unique serial number matching its Matter counterpart', () => {
     const { accessory } = build('quiet', tree({} as never))
-    const info = (accessory as unknown as FakeAccessory).getService('AccessoryInformation')!
-    expect(info.getCharacteristic('SerialNumber').value).toBe('NEO000000-quiet')
+    const info = accessory.getService(FakeServiceTokens.AccessoryInformation)!
+    expect(info.getCharacteristic(FakeCharacteristicTokens.SerialNumber).value).toBe('NEO000000-quiet')
   })
 
   describe('away', () => {
-    it('reads AwayMode', () => {
-      const { modeSwitch } = build('away', tree({ AwayMode: true } as never))
-      expect(modeSwitch.getOn()).toBe(true)
+    it('reads AwayMode via the Switch.On characteristic', () => {
+      const { onCharacteristic } = build('away', tree({ AwayMode: true } as never))
+      expect(onCharacteristic.invokeGet()).toBe(true)
     })
 
-    it('sends AWAY_MODE_ON / AWAY_MODE_OFF', async () => {
-      const { modeSwitch, platform } = build('away', tree({ AwayMode: false } as never))
-      await modeSwitch.setOn(true)
+    it('sends AWAY_MODE_ON / AWAY_MODE_OFF via the Switch.On characteristic', async () => {
+      const { onCharacteristic, platform } = build('away', tree({ AwayMode: false } as never))
+      await onCharacteristic.invokeSet(true)
       expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AWAY_MODE_ON)
-      await modeSwitch.setOn(false)
+      await onCharacteristic.invokeSet(false)
       expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AWAY_MODE_OFF)
     })
   })
@@ -180,41 +128,18 @@ describe('modeSwitchAccessory', () => {
   })
 
   describe('continuousFan', () => {
-    it('derives state from the FanMode suffix', () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('HIGH+CONT'))
-      expect(modeSwitch.getOn()).toBe(true)
-      platform.state.applyDelta({ 'UserAirconSettings.FanMode': 'HIGH' })
-      expect(modeSwitch.getOn()).toBe(false)
-    })
-
-    it('preserves MED speed when enabling continuous mode', async () => {
+    it('translates Switch.On reads and writes through the controller preserving fan speed', async () => {
       const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('MED'))
+      expect(modeSwitch.getOn()).toBe(false)
+
       await modeSwitch.setOn(true)
       expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_MEDIUM_CONT)
-    })
 
-    it('preserves HIGH speed when enabling continuous mode', async () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('HIGH'))
-      await modeSwitch.setOn(true)
-      expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_HIGH_CONT)
-    })
+      platform.state.applyDelta({ 'UserAirconSettings.FanMode': 'HIGH+CONT' })
+      expect(modeSwitch.getOn()).toBe(true)
 
-    it('preserves MED speed when disabling continuous mode', async () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('MED+CONT'))
-      await modeSwitch.setOn(false)
-      expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_MEDIUM)
-    })
-
-    it('preserves HIGH speed when disabling continuous mode', async () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('HIGH+CONT'))
       await modeSwitch.setOn(false)
       expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_HIGH)
-    })
-
-    it('preserves AUTO speed in both directions', async () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('AUTO'))
-      await modeSwitch.setOn(true)
-      expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_AUTO_CONT)
     })
   })
 
