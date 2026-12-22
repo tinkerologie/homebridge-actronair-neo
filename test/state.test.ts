@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
-import { describe, expect, it, vi } from 'vitest'
-import { StatusResponseSchema } from '../src/neo/schemas.js'
+import { describe, expect, expectTypeOf, it, vi } from 'vitest'
+import { NEO_PATHS, StatusResponseSchema, zonePath } from '../src/neo/schemas.js'
 import { NeoState } from '../src/neo/state.js'
 
 function tree() {
@@ -268,5 +268,113 @@ describe('neoState', () => {
     s.replace(next)
 
     expect(seen[0].has('UserAirconSettings.Mode')).toBe(true)
+  })
+
+  it('rejects null on identifier and string deltas for REST resync instead of coercing to "null"', () => {
+    const s = new NeoState()
+    s.replace(tree())
+    const originalTitle = s.get<string>('RemoteZoneInfo[0].NV_Title')
+    const originalModel = s.get<string>('AirconSystem.MasterWCModel')
+
+    const r1 = s.applyDelta({ 'RemoteZoneInfo[0].NV_Title': null })
+    expect(r1.ok).toBe(false)
+    expect(r1.rejected.map(r => r.path)).toEqual(['RemoteZoneInfo[0].NV_Title'])
+    expect(s.get('RemoteZoneInfo[0].NV_Title')).toBe(originalTitle)
+
+    const r2 = s.applyDelta({ 'AirconSystem.MasterWCModel': null })
+    expect(r2.ok).toBe(false)
+    expect(r2.rejected.map(r => r.path)).toEqual(['AirconSystem.MasterWCModel'])
+    expect(s.get('AirconSystem.MasterWCModel')).toBe(originalModel)
+
+    const r3 = s.applyDelta({ 'AirconSystem.Peripherals[0].ConnectionState': null })
+    expect(r3.ok).toBe(false)
+    expect(r3.rejected.map(r => r.path)).toEqual(['AirconSystem.Peripherals[0].ConnectionState'])
+  })
+
+  it('applies live UserAirconSettings.ModeSupport leaf deltas and notifies listeners', () => {
+    const s = new NeoState()
+    s.replace(tree())
+    const seen: Array<Set<string>> = []
+    s.onChange(paths => seen.push(paths))
+
+    const applied = s.applyDelta({ 'UserAirconSettings.ModeSupport.Fan': false })
+    expect(applied.ok).toBe(true)
+    expect(applied.rejected).toHaveLength(0)
+    expect(applied.ignored).toHaveLength(0)
+    expect(s.get('UserAirconSettings.ModeSupport.Fan')).toBe(false)
+    expect(seen).toHaveLength(1)
+    expect(seen[0].has('UserAirconSettings.ModeSupport.Fan')).toBe(true)
+  })
+
+  it('emits ModeSupport leaf paths when the optional ModeSupport subtree appears or disappears', () => {
+    const s = new NeoState()
+    const without = tree()
+    delete without.UserAirconSettings.ModeSupport
+    s.replace(without)
+
+    let seen = new Set<string>()
+    s.onChange((paths) => {
+      seen = paths
+    })
+
+    const withModeSupport = tree()
+    s.replace(withModeSupport)
+    expect(seen).toContain('UserAirconSettings.ModeSupport.Cool')
+    expect(seen).toContain('UserAirconSettings.ModeSupport.Fan')
+
+    const removedAgain = tree()
+    delete removedAgain.UserAirconSettings.ModeSupport
+    s.replace(removedAgain)
+    expect(seen).toContain('UserAirconSettings.ModeSupport.Cool')
+    expect(seen).toContain('UserAirconSettings.ModeSupport.Dry')
+  })
+
+  it('reads typed consumed paths via read() and rejects phantom paths at compile time', () => {
+    const s = new NeoState()
+    expect(s.read(NEO_PATHS.user.isOn)).toBeUndefined()
+
+    s.replace(tree())
+    const isOn = s.read(NEO_PATHS.user.isOn)
+    const mode = s.read(NEO_PATHS.user.mode)
+    const zoneTemp = s.read(zonePath(0, 'LiveTemp_oC'))
+    const limits = s.read(NEO_PATHS.limits.userSetpoint)
+
+    expectTypeOf(isOn).toEqualTypeOf<boolean | undefined>()
+    expectTypeOf(mode).toEqualTypeOf<string | undefined>()
+    expectTypeOf(zoneTemp).toEqualTypeOf<number | undefined>()
+    expect(isOn).toBeTypeOf('boolean')
+    expect(mode).toBeTypeOf('string')
+    expect(zoneTemp).toBeTypeOf('number')
+    expect(limits).toBeDefined()
+
+    // @ts-expect-error unconsumed path must fail typecheck on read()
+    const _bad = () => s.read('RemoteZoneInfo[0].ZonePosition')
+    expect(_bad).toBeDefined()
+  })
+
+  it('handles deep-equal vs changed plain-object deltas on RemoteZoneInfo[].Sensors', () => {
+    const s = new NeoState()
+    s.replace(tree())
+    const path = zonePath(0, 'Sensors')
+    const current = s.read(path)
+    expect(current).toBeDefined()
+
+    const listener = vi.fn()
+    s.onChange(listener)
+
+    const same = s.applyDelta({
+      [path]: structuredClone(current),
+    })
+    expect(same.ok).toBe(true)
+    expect(listener).not.toHaveBeenCalled()
+
+    const updated = {
+      ...structuredClone(current),
+      extra: { NV_Kind: 'C1' },
+    }
+    const changed = s.applyDelta({ [path]: updated })
+    expect(changed.ok).toBe(true)
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(s.read(path)).toEqual(updated)
   })
 })

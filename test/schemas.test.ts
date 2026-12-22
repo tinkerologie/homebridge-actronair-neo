@@ -1,17 +1,23 @@
+import type { ConsumedPath, ConsumedPathValue } from '../src/neo/schemas.js'
 import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, expectTypeOf, it } from 'vitest'
 import { getPath, setPath } from '../src/neo/paths.js'
 import {
   AcSystemsSchema,
+  busSensorPath,
   CommandResponseSchema,
   ConnectionDetailsSchema,
+  CONSUMED_LEAF_PATHS,
   DeviceCodeSchema,
   FullStatusPushSchema,
   isConsumedAncestorPath,
+  NEO_PATHS,
+  peripheralPath,
   StatusChangeSchema,
   StatusResponseSchema,
   TokenSchema,
   validateDeltaValue,
+  zonePath,
 } from '../src/neo/schemas.js'
 
 const fixture = (n: string) => JSON.parse(readFileSync(`test/fixtures/${n}.json`, 'utf8'))
@@ -65,20 +71,18 @@ describe('neo schemas', () => {
     expect(parsed._embedded['ac-system'][0].serial).toBe('neo000000')
   })
 
-  it('accepts identifier fields the cloud sends as numbers, as strings (upstream ActronAirAPI 6411d4c)', () => {
-    const status = fixture('rest-status')
-    const sys = status.lastKnownState.AirconSystem
-    sys.MasterWCModel = 1000
-    sys.IndoorUnit.NV_ModelNumber = 561
-    sys.OutdoorUnit.Family = 7
-    sys.Peripherals[0].SerialNumber = 123456
-    status.wcFirmware = 2
-    const parsed = StatusResponseSchema.parse(status)
-    const out = parsed.lastKnownState.AirconSystem!
-    expect(out.MasterWCModel).toBe('1000')
-    expect(out.IndoorUnit!.NV_ModelNumber).toBe('561')
-    expect(out.OutdoorUnit!.Family).toBe('7')
-    expect(out.Peripherals![0].SerialNumber).toBe('123456')
+  it('accepts numeric wcFirmware envelope metadata as a string on push payloads', () => {
+    const full = {
+      ...fixture('full-status'),
+      wcFirmware: 2,
+    }
+    expect(FullStatusPushSchema.parse(full).wcFirmware).toBe('2')
+
+    const delta = {
+      ...fixture('status-change'),
+      wcFirmware: 42,
+    }
+    expect(StatusChangeSchema.parse(delta).wcFirmware).toBe('42')
   })
 
   it('tolerates unknown extra fields', () => {
@@ -197,13 +201,239 @@ describe('absent-numeric sentinels on coerced fields', () => {
     expect(validateDeltaValue('RemoteZoneInfo[2].LiveTemp_oC', 'NA')).toEqual({ ok: true, value: undefined })
     expect(validateDeltaValue('MasterInfo.LiveOutdoorTemp_oC', '19')).toEqual({ ok: true, value: 19 })
   })
+})
 
-  it('coerces numeric values to string for string delta paths', () => {
-    expect(validateDeltaValue('AirconSystem.Peripherals[0].SerialNumber', 12345)).toEqual({ ok: true, value: '12345' })
-    expect(validateDeltaValue('AirconSystem.Sensors[0].Designator', 1)).toEqual({ ok: true, value: '1' })
-    expect(validateDeltaValue('RemoteZoneInfo[0].NV_Title', 101)).toEqual({ ok: true, value: '101' })
+describe('consumed-field REST/MQTT schema parity', () => {
+  const IDENTIFIER_CASES: Array<{ path: string, sampleNumber: number }> = [
+    { path: 'AirconSystem.MasterWCModel', sampleNumber: 1000 },
+    { path: 'AirconSystem.IndoorUnit.NV_ModelNumber', sampleNumber: 561 },
+    { path: 'AirconSystem.OutdoorUnit.Family', sampleNumber: 7 },
+    { path: 'AirconSystem.Peripherals[0].SerialNumber', sampleNumber: 12345 },
+    { path: 'AirconSystem.Sensors[0].Designator', sampleNumber: 1 },
+    { path: 'RemoteZoneInfo[0].NV_Title', sampleNumber: 101 },
+  ]
+
+  for (const { path, sampleNumber } of IDENTIFIER_CASES) {
+    it(`accepts strings and stringifies finite numbers identically across REST and MQTT for ${path}`, () => {
+      const raw = fixture('rest-status')
+      expect(setPath(raw.lastKnownState, path, sampleNumber)).toBe(true)
+      const parsed = StatusResponseSchema.parse(raw)
+      expect(getPath(parsed.lastKnownState, path)).toBe(String(sampleNumber))
+
+      expect(validateDeltaValue(path, sampleNumber)).toEqual({
+        ok: true,
+        value: String(sampleNumber),
+      })
+      expect(validateDeltaValue(path, 'valid-label')).toEqual({ ok: true, value: 'valid-label' })
+    })
+
+    it(`rejects null, booleans, and objects identically across REST and MQTT for ${path} (never coerces null to "null")`, () => {
+      for (const bad of [
+        null,
+        true,
+        { nested: 1 },
+      ]) {
+        const raw = fixture('rest-status')
+        expect(setPath(raw.lastKnownState, path, bad)).toBe(true)
+        expect(() => StatusResponseSchema.parse(raw)).toThrow()
+
+        const delta = validateDeltaValue(path, bad)
+        expect(delta.ok).toBe(false)
+        if (!delta.ok)
+          expect(delta.kind).toBe('invalid-value')
+      }
+    })
+  }
+
+  const STRICT_STRING_PATHS = [
+    'UserAirconSettings.Mode',
+    'UserAirconSettings.FanMode',
+    'LiveAircon.CompressorMode',
+    'AirconSystem.Peripherals[0].ConnectionState',
+  ]
+
+  for (const path of STRICT_STRING_PATHS) {
+    it(`rejects null and numeric values identically across REST and MQTT for strict string field ${path}`, () => {
+      for (const bad of [null, 42, false]) {
+        const raw = fixture('rest-status')
+        expect(setPath(raw.lastKnownState, path, bad)).toBe(true)
+        expect(() => StatusResponseSchema.parse(raw)).toThrow()
+
+        const delta = validateDeltaValue(path, bad)
+        expect(delta.ok).toBe(false)
+        if (!delta.ok)
+          expect(delta.kind).toBe('invalid-value')
+      }
+      expect(validateDeltaValue(path, 'Connected')).toEqual({ ok: true, value: 'Connected' })
+    })
+  }
+
+  it('validates UserAirconSettings.ModeSupport leaf paths on MQTT deltas identically to REST snapshots', () => {
+    for (const key of ['Cool', 'Heat', 'Auto', 'Fan', 'Dry']) {
+      const path = `UserAirconSettings.ModeSupport.${key}`
+      expect(validateDeltaValue(path, true)).toEqual({ ok: true, value: true })
+      expect(validateDeltaValue(path, false)).toEqual({ ok: true, value: false })
+
+      const bad = validateDeltaValue(path, 'true')
+      expect(bad.ok).toBe(false)
+      if (!bad.ok)
+        expect(bad.kind).toBe('invalid-value')
+
+      const badNull = validateDeltaValue(path, null)
+      expect(badNull.ok).toBe(false)
+      if (!badNull.ok)
+        expect(badNull.kind).toBe('invalid-value')
+    }
+    expect(isConsumedAncestorPath('UserAirconSettings.ModeSupport')).toBe(true)
   })
 
+  it('removes the three unread snapshot fields from validation while preserving unknown-field pass-through', () => {
+    const unreadFields = [
+      'MasterInfo.ControlAllZones',
+      'LiveAircon.CompressorChasingTemperature',
+      'LiveAircon.CompressorLiveTemperature',
+    ]
+
+    for (const path of unreadFields) {
+      // Invalid/unexpected values on unread fields pass through REST parsing untouched.
+      const raw = fixture('rest-status')
+      if (path === 'MasterInfo.ControlAllZones')
+        raw.lastKnownState.MasterInfo.ControlAllZones = 'not-a-boolean'
+      else
+        expect(setPath(raw.lastKnownState, path, 'not-a-number')).toBe(true)
+
+      const parsed = StatusResponseSchema.parse(raw)
+      expect(getPath(parsed.lastKnownState, path)).toBe(
+        path === 'MasterInfo.ControlAllZones'
+          ? 'not-a-boolean'
+          : 'not-a-number',
+      )
+
+      // Unread fields are absent from the consumed registry and ignored quietly on MQTT deltas.
+      expect(CONSUMED_LEAF_PATHS).not.toContain(path)
+      const delta = validateDeltaValue(path, 22)
+      expect(delta.ok).toBe(false)
+      if (!delta.ok)
+        expect(delta.kind).toBe('unknown-path')
+    }
+  })
+
+  it('validates every registered consumed leaf path through validateDeltaValue with REST parity', () => {
+    const parsed = StatusResponseSchema.parse(fixture('rest-status')).lastKnownState
+    expect(CONSUMED_LEAF_PATHS.length).toBeGreaterThan(50)
+
+    for (const normalizedPath of CONSUMED_LEAF_PATHS) {
+      const concretePath = normalizedPath.replace(/\[\]/g, '[0]')
+      const fixtureValue = getPath(parsed, concretePath)
+      if (fixtureValue !== undefined) {
+        const result = validateDeltaValue(concretePath, fixtureValue)
+        expect(result, `${concretePath} should validate its own REST fixture value`).toEqual({
+          ok: true,
+          value: fixtureValue,
+        })
+      }
+      else {
+        // Optional fields omitted by the fixture (e.g. MinCoolSetpoint) are still recognized
+        // as known paths rather than unknown-path.
+        const probe = validateDeltaValue(concretePath, Symbol('invalid'))
+        expect(probe.ok).toBe(false)
+        if (!probe.ok)
+          expect(probe.kind, `${concretePath} must be registered`).toBe('invalid-value')
+      }
+    }
+  })
+
+  it('validates RemoteZoneInfo[].Sensors deltas identically to REST snapshots', () => {
+    const valid = {
+      '25G00001': { NV_Kind: 'ZS: 999' },
+    }
+    expect(validateDeltaValue(zonePath(0, 'Sensors'), valid)).toEqual({ ok: true, value: valid })
+
+    for (const bad of [
+      null,
+      'C1',
+      {
+        '25G00001': { NV_Kind: 123 },
+      },
+    ]) {
+      const result = validateDeltaValue(zonePath(0, 'Sensors'), bad)
+      expect(result.ok).toBe(false)
+      if (!result.ok)
+        expect(result.kind).toBe('invalid-value')
+    }
+  })
+
+  it('exports typed path constants and bounded index path builders', () => {
+    expect(NEO_PATHS.user.isOn).toBe('UserAirconSettings.isOn')
+    expect(NEO_PATHS.user.modeSupportFan).toBe('UserAirconSettings.ModeSupport.Fan')
+    expect(NEO_PATHS.master.liveOutdoorTemp).toBe('MasterInfo.LiveOutdoorTemp_oC')
+    expect(NEO_PATHS.live.outdoorAmbientSensErr).toBe('LiveAircon.OutdoorUnit.AmbientSensErr')
+    expect(NEO_PATHS.limits.userSetpoint).toBe('NV_Limits.UserSetpoint_oC')
+
+    expect(zonePath(2, 'LiveTemp_oC')).toBe('RemoteZoneInfo[2].LiveTemp_oC')
+    expect(peripheralPath(1, 'RSSI.Local')).toBe('AirconSystem.Peripherals[1].RSSI.Local')
+    expect(busSensorPath(0, 'Detected')).toBe('AirconSystem.Sensors[0].Detected')
+
+    expect(() => zonePath(-1, 'LiveTemp_oC')).toThrow(RangeError)
+    expect(() => zonePath(1.5, 'LiveTemp_oC')).toThrow(RangeError)
+    expect(() => peripheralPath(-1, 'SerialNumber')).toThrow(RangeError)
+    expect(() => busSensorPath(Number.NaN, 'Designator')).toThrow(RangeError)
+
+    // Compile-time guarantees: valid consumed paths typecheck and resolve exact value types,
+    // while unconsumed or misspelled paths fail typecheck.
+    const validStatic: ConsumedPath = NEO_PATHS.user.isOn
+    const validZone: ConsumedPath = zonePath(0, 'LiveTemp_oC')
+    expect(validStatic).toBe('UserAirconSettings.isOn')
+    expect(validZone).toBe('RemoteZoneInfo[0].LiveTemp_oC')
+
+    expectTypeOf<ConsumedPathValue<'UserAirconSettings.isOn'>>().toEqualTypeOf<boolean>()
+    expectTypeOf<ConsumedPathValue<'UserAirconSettings.Mode'>>().toEqualTypeOf<string>()
+    expectTypeOf<ConsumedPathValue<'UserAirconSettings.EnabledZones'>>().toEqualTypeOf<boolean[]>()
+    expectTypeOf<ConsumedPathValue<`RemoteZoneInfo[${number}].LiveTemp_oC`>>().toEqualTypeOf<number>()
+
+    // @ts-expect-error unconsumed field ZonePosition must not be assignable to ConsumedPath
+    const _phantomZone: ConsumedPath = 'RemoteZoneInfo[0].ZonePosition'
+    // @ts-expect-error removed unread field ControlAllZones must not be assignable to ConsumedPath
+    const _unreadMaster: ConsumedPath = 'MasterInfo.ControlAllZones'
+    // @ts-expect-error removed unread field CompressorLiveTemperature must not be assignable to ConsumedPath
+    const _unreadLive: ConsumedPath = 'LiveAircon.CompressorLiveTemperature'
+    // @ts-expect-error misspelled path must not be assignable to ConsumedPath
+    const _typo: ConsumedPath = 'UserAirconSettings.isOnn'
+    // @ts-expect-error unconsumed zone field must be rejected by zonePath()
+    const _badZoneField = () => zonePath(0, 'ZonePosition')
+    expect([
+      _phantomZone,
+      _unreadMaster,
+      _unreadLive,
+      _typo,
+      _badZoneField,
+    ]).toBeDefined()
+  })
+
+  it('classifies strict ancestors of consumed delta paths via isConsumedAncestorPath', () => {
+    // True for ancestors of allowlisted leaves (including bracket-indexed parents)
+    expect(isConsumedAncestorPath('UserAirconSettings.AfterHours')).toBe(true)
+    expect(isConsumedAncestorPath('UserAirconSettings.ModeSupport')).toBe(true)
+    expect(isConsumedAncestorPath('LiveAircon.OutdoorUnit')).toBe(true)
+    expect(isConsumedAncestorPath('NV_Limits.UserSetpoint_oC')).toBe(true)
+    expect(isConsumedAncestorPath('RemoteZoneInfo[0]')).toBe(true)
+    expect(isConsumedAncestorPath('RemoteZoneInfo')).toBe(true)
+
+    // False for unread subtrees
+    expect(isConsumedAncestorPath('NV_Schedule')).toBe(false)
+    expect(isConsumedAncestorPath('NV_Schedule.Events')).toBe(false)
+    expect(isConsumedAncestorPath('SomeUnreadSubtree')).toBe(false)
+
+    // False for an allowlisted leaf itself (not a strict ancestor)
+    expect(isConsumedAncestorPath('UserAirconSettings.EnabledZones')).toBe(false)
+
+    // False for a partial-segment prefix
+    expect(isConsumedAncestorPath('UserAirconSettings.After')).toBe(false)
+    expect(isConsumedAncestorPath('')).toBe(false)
+  })
+})
+
+describe('envelope and connection detail schemas', () => {
   it('parses connection details with RTCDetails envelope and camelCase keys', () => {
     const wrapped = {
       RTCDetails: {
@@ -255,26 +485,5 @@ describe('absent-numeric sentinels on coerced fields', () => {
     }
     const parsed = StatusChangeSchema.parse(directDeltas)
     expect(parsed.event['UserAirconSettings.isOn']).toBe(true)
-  })
-
-  it('classifies strict ancestors of consumed delta paths via isConsumedAncestorPath', () => {
-    // True for ancestors of allowlisted leaves (including bracket-indexed parents)
-    expect(isConsumedAncestorPath('UserAirconSettings.AfterHours')).toBe(true)
-    expect(isConsumedAncestorPath('LiveAircon.OutdoorUnit')).toBe(true)
-    expect(isConsumedAncestorPath('NV_Limits.UserSetpoint_oC')).toBe(true)
-    expect(isConsumedAncestorPath('RemoteZoneInfo[0]')).toBe(true)
-    expect(isConsumedAncestorPath('RemoteZoneInfo')).toBe(true)
-
-    // False for unread subtrees
-    expect(isConsumedAncestorPath('NV_Schedule')).toBe(false)
-    expect(isConsumedAncestorPath('NV_Schedule.Events')).toBe(false)
-    expect(isConsumedAncestorPath('SomeUnreadSubtree')).toBe(false)
-
-    // False for an allowlisted leaf itself (not a strict ancestor)
-    expect(isConsumedAncestorPath('UserAirconSettings.EnabledZones')).toBe(false)
-
-    // False for a partial-segment prefix
-    expect(isConsumedAncestorPath('UserAirconSettings.After')).toBe(false)
-    expect(isConsumedAncestorPath('')).toBe(false)
   })
 })

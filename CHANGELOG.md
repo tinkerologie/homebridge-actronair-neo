@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Unified ActronAir status snapshot schemas and MQTT `status-change` delta validation under a single consumed-field registry with exported typed state paths. Identifier and string fields now apply identical validation across REST and MQTT (rejecting `null` values for REST resync instead of coercing them to literal `"null"` strings), live `UserAirconSettings.ModeSupport` MQTT deltas are now validated and applied, and three unread status fields (`MasterInfo.ControlAllZones`, `LiveAircon.CompressorChasingTemperature`, `LiveAircon.CompressorLiveTemperature`) are no longer validated while unknown upstream fields still pass through untouched. (#65)
+
 ## [1.3.4] - 2026-11-25
 
 ### Fixed
