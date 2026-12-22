@@ -1,65 +1,16 @@
 import { readFileSync } from 'node:fs'
-import { HAPStatus } from 'homebridge'
 import { describe, expect, it, vi } from 'vitest'
 import { OutdoorTempAccessory } from '../src/accessories/outdoorTemp.js'
 import { getUsableOutdoorTemp } from '../src/neo/capabilities.js'
 import { StatusResponseSchema } from '../src/neo/schemas.js'
 import { NeoState } from '../src/neo/state.js'
-
-/** Minimal fakes for the slice of HAP the accessory touches — mirrors test/master.test.ts. */
-class FakeCharacteristic {
-  value: unknown
-  private getter?: () => unknown
-
-  onGet(fn: () => unknown) {
-    this.getter = fn
-    return this
-  }
-
-  invokeGet() {
-    return this.getter?.()
-  }
-}
-
-class FakeService {
-  characteristics = new Map<unknown, FakeCharacteristic>()
-  updates: Array<{ id: unknown, value: unknown }> = []
-
-  getCharacteristic(id: unknown) {
-    let c = this.characteristics.get(id)
-    if (!c) {
-      c = new FakeCharacteristic()
-      this.characteristics.set(id, c)
-    }
-    return c
-  }
-
-  setCharacteristic(id: unknown, value: unknown) {
-    this.getCharacteristic(id).value = value
-    return this
-  }
-
-  updateCharacteristic(id: unknown, value: unknown) {
-    this.updates.push({ id, value })
-    this.getCharacteristic(id).value = value
-    return this
-  }
-}
-
-const Characteristic = {
-  Manufacturer: 'Manufacturer',
-  Model: 'Model',
-  SerialNumber: 'SerialNumber',
-  Name: 'Name',
-  CurrentTemperature: 'CurrentTemperature',
-  StatusActive: 'StatusActive',
-  StatusFault: { NO_FAULT: 0, GENERAL_FAULT: 1 },
-}
-
-const ServiceTokens = {
-  AccessoryInformation: 'AccessoryInformation',
-  TemperatureSensor: 'TemperatureSensor',
-}
+import {
+  FakeCharacteristicTokens as Characteristic,
+  createFakeHapApi,
+  FakeAccessory,
+  FakeHAPStatus as HAPStatus,
+  FakeServiceTokens as ServiceTokens,
+} from './helpers/fakeHap.js'
 
 function baseTree() {
   return {
@@ -84,17 +35,7 @@ function makeHarness(tree: ReturnType<typeof baseTree>) {
   state.setCloudConnected(true)
   state.replace(tree)
 
-  const services = new Map<string, FakeService>()
-  services.set(ServiceTokens.AccessoryInformation, new FakeService())
-  const accessory = {
-    displayName: 'Outdoor Temperature',
-    getService: (token: string) => services.get(token),
-    addService: (token: string) => {
-      const s = new FakeService()
-      services.set(token, s)
-      return s
-    },
-  }
+  const accessory = new FakeAccessory('Outdoor Temperature')
 
   const platform = {
     state,
@@ -107,15 +48,11 @@ function makeHarness(tree: ReturnType<typeof baseTree>) {
     Service: ServiceTokens,
     Characteristic,
     serial: 'ABC123',
-    api: {
-      hap: { HAPStatus, HapStatusError: class HapStatusError extends Error {
-        constructor(public hapStatus: HAPStatus) { super(`HAP ${hapStatus}`) }
-      } },
-    },
+    api: createFakeHapApi(),
   }
 
   const outdoor = new OutdoorTempAccessory(platform as never, accessory as never)
-  const sensor = services.get(ServiceTokens.TemperatureSensor)!
+  const sensor = accessory.getService(ServiceTokens.TemperatureSensor)!
 
   return { state, outdoor, sensor }
 }
@@ -195,7 +132,7 @@ describe('outdoorTempAccessory', () => {
     const { outdoor } = makeHarness(tree)
 
     expect(() => outdoor.getCurrentTemperature()).toThrow()
-    expect(() => outdoor.getCurrentTemperature()).toThrowError(expect.objectContaining({ hapStatus: HAPStatus.SERVICE_COMMUNICATION_FAILURE }))
+    expect(() => outdoor.getCurrentTemperature()).toThrow(expect.objectContaining({ hapStatus: HAPStatus.SERVICE_COMMUNICATION_FAILURE }))
   })
 
   it('reports a fault when the unit says its ambient sensor has failed, and clears it when it recovers', () => {

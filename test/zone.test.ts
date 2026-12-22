@@ -1,142 +1,15 @@
-import type { CharacteristicValue } from 'homebridge'
 import { readFileSync } from 'node:fs'
-import { HAPStatus } from 'homebridge'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ZoneAccessory } from '../src/accessories/zone.js'
 import { StatusResponseSchema } from '../src/neo/schemas.js'
 import { NeoState } from '../src/neo/state.js'
 import { NeoCommand } from '../src/neo/types.js'
-
-// --- Minimal fake HAP layer -------------------------------------------------
-// ponytail: hand-rolled fakes instead of real hap-nodejs machinery — this accessory only
-// needs get/set/update semantics, not UUID validation or characteristic perms.
-
-const ServiceTypes = {
-  AccessoryInformation: 'AccessoryInformation',
-  Switch: 'Switch',
-  HeaterCooler: 'HeaterCooler',
-  HumiditySensor: 'HumiditySensor',
-  TemperatureSensor: 'TemperatureSensor',
-  Battery: 'Battery',
-}
-
-const CharacteristicTypes = {
-  Manufacturer: 'Manufacturer',
-  Model: 'Model',
-  SerialNumber: 'SerialNumber',
-  Name: 'Name',
-  On: 'On',
-  Active: { ACTIVE: 1, INACTIVE: 0 },
-  CurrentHeaterCoolerState: {
-    INACTIVE: 0,
-    IDLE: 1,
-    HEATING: 2,
-    COOLING: 3,
-  },
-  TargetHeaterCoolerState: { AUTO: 0, HEAT: 1, COOL: 2 },
-  CurrentTemperature: 'CurrentTemperature',
-  HeatingThresholdTemperature: 'HeatingThresholdTemperature',
-  CoolingThresholdTemperature: 'CoolingThresholdTemperature',
-  CurrentRelativeHumidity: 'CurrentRelativeHumidity',
-  StatusActive: 'StatusActive',
-  BatteryLevel: 'BatteryLevel',
-  ChargingState: { NOT_CHARGEABLE: 0 },
-  StatusLowBattery: { BATTERY_LEVEL_NORMAL: 0, BATTERY_LEVEL_LOW: 1 },
-}
-
-class FakeCharacteristic {
-  value: CharacteristicValue = 0
-  props: Record<string, unknown> = {}
-  private getHandler?: () => CharacteristicValue
-  private setHandler?: (v: CharacteristicValue) => unknown
-
-  onGet(fn: () => CharacteristicValue) {
-    this.getHandler = fn
-    return this
-  }
-
-  onSet(fn: (v: CharacteristicValue) => unknown) {
-    this.setHandler = fn
-    return this
-  }
-
-  setProps(p: Record<string, unknown>) {
-    this.props = {
-      ...this.props,
-      ...p,
-    }
-    return this
-  }
-
-  updateValue(v: CharacteristicValue) {
-    this.value = v
-    return this
-  }
-
-  async invokeSet(v: CharacteristicValue) {
-    return this.setHandler?.(v)
-  }
-
-  invokeGet() {
-    return this.getHandler?.()
-  }
-}
-
-class FakeService {
-  characteristics = new Map<unknown, FakeCharacteristic>()
-  constructor(public type: unknown) {}
-
-  getCharacteristic(id: unknown): FakeCharacteristic {
-    let c = this.characteristics.get(id)
-    if (!c) {
-      c = new FakeCharacteristic()
-      this.characteristics.set(id, c)
-    }
-    return c
-  }
-
-  setCharacteristic(id: unknown, value: CharacteristicValue) {
-    this.getCharacteristic(id).value = value
-    return this
-  }
-
-  updateCharacteristic(id: unknown, value: CharacteristicValue) {
-    this.getCharacteristic(id).value = value
-    return this
-  }
-}
-
-class FakeAccessory {
-  services = new Map<unknown, FakeService>()
-  context: Record<string, unknown> = {}
-  constructor(public displayName: string) {
-    // Real PlatformAccessory instances always carry a pre-created AccessoryInformation service.
-    this.services.set(ServiceTypes.AccessoryInformation, new FakeService(ServiceTypes.AccessoryInformation))
-  }
-
-  getService(type: unknown): FakeService | undefined {
-    return this.services.get(type)
-  }
-
-  addService(type: unknown): FakeService {
-    const s = new FakeService(type)
-    this.services.set(type, s)
-    return s
-  }
-
-  removeService(s: FakeService) {
-    for (const [k, v] of this.services) {
-      if (v === s)
-        this.services.delete(k)
-    }
-  }
-}
-
-class FakeHapStatusError extends Error {
-  constructor(public hapStatus: number) {
-    super('hap status error')
-  }
-}
+import {
+  FakeCharacteristicTokens as CharacteristicTypes,
+  createFakeHapApi,
+  FakeAccessory,
+  FakeServiceTokens as ServiceTypes,
+} from './helpers/fakeHap.js'
 
 interface MakePlatformOpts {
   zonesAsHeaterCoolers?: boolean
@@ -204,13 +77,7 @@ function makePlatform(opts: MakePlatformOpts = {}) {
       zonesAsHeaterCoolers: false,
       ...opts,
     },
-    api: {
-      hap: {
-        HAPStatus,
-        HapStatusError: FakeHapStatusError,
-        Perms: { PAIRED_READ: 'pr', PAIRED_WRITE: 'pw', NOTIFY: 'ev' },
-      },
-    },
+    api: createFakeHapApi(),
   } as never
 
   return { platform, state, commands, log }

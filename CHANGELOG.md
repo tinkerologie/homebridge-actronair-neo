@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Raised the declared Node.js 22 engine floor to `^22.12.0 || ^24 || ^26` to match Homebridge 2.5's runtime requirement.
+- Consolidated the HomeKit accessory test harnesses into a shared fake HAP test adapter and removed all remaining runtime value imports from `homebridge` in the test suite.
+
 ### Fixed
 
 - Unified ActronAir status snapshot schemas and MQTT `status-change` delta validation under a single consumed-field registry with exported typed state paths. Identifier and string fields now apply identical validation across REST and MQTT (rejecting `null` values for REST resync instead of coercing them to literal `"null"` strings), live `UserAirconSettings.ModeSupport` MQTT deltas are now validated and applied, and three unread status fields (`MasterInfo.ControlAllZones`, `LiveAircon.CompressorChasingTemperature`, `LiveAircon.CompressorLiveTemperature`) are no longer validated while unknown upstream fields still pass through untouched. (#65)
