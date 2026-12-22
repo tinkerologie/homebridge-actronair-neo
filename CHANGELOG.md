@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `GLOSSARY.md` defining canonical ActronAir Neo domain terms (Master, Zone, Setpoint Variance, Continuous Mode, After-Hours). (#67)
+
 ### Changed
 
+- Introduced a shared `NeoHvacController` and typed `NeoControlError` for Master, Fan, Mode Switches (Away, Quiet, Continuous Mode, Turbo), and After-Hours across HomeKit and Matter. HomeKit adapters translate control errors to HAP service communication failures and Matter adapters translate them to Homebridge 2.5+ `api.matter.status` protocol status errors (falling back safely to standard errors on Homebridge 2.0–2.4). (#67)
 - Removed the unused OAuth2 device-code flow and schema from runtime authentication (`NeoAuth`), leaving the Homebridge settings UI server as the sole owner of interactive account linking.
 - Raised the declared Node.js 22 engine floor to `^22.12.0 || ^24 || ^26` to match Homebridge 2.5's runtime requirement.
 - Consolidated the HomeKit accessory test harnesses into a shared fake HAP test adapter and removed all remaining runtime value imports from `homebridge` in the test suite.

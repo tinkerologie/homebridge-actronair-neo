@@ -2,10 +2,10 @@ import type { MatterAccessory } from 'homebridge'
 import type { ActronAirNeoPlatform, Discovered } from '../platform.js'
 import type { CachedThermostatAttributes } from './thermostat.js'
 import type { MatterBinding } from './types.js'
-import { getUsableMasterHumidity, getUsableMasterTemp, resolveSetpointBounds } from '../neo/capabilities.js'
-import { ClimateMode, FanMode, NeoCommand } from '../neo/types.js'
+import { NEO_PATHS } from '../neo/schemas.js'
+import { ClimateMode, FanMode } from '../neo/types.js'
 import { changedLimits, clampSetpoint, thermostatLimits } from './thermostat.js'
-import { assertMatterCommandSuccess, matterString } from './types.js'
+import { matterString, runMatterControl } from './types.js'
 
 type MatterAccessoryPart = NonNullable<MatterAccessory['parts']>[number]
 
@@ -32,6 +32,7 @@ enum MatterFanMode {
   High = 3,
   Auto = 5,
 }
+
 function resolveFanModeSequence(speeds: FanMode[]): number {
   const hasAuto = speeds.includes(FanMode.AUTO)
   const hasMed = speeds.includes(FanMode.MEDIUM)
@@ -41,27 +42,17 @@ function resolveFanModeSequence(speeds: FanMode[]): number {
   return hasMed ? 0 /* OffLowMedHigh */ : 1 /* OffLowHigh */
 }
 
-function fanSpeedCommand(platform: ActronAirNeoPlatform, speed: 'LOW' | 'MED' | 'HIGH' | 'AUTO'): NeoCommand {
-  const isCont = platform.state.get<string>('UserAirconSettings.FanMode')?.endsWith('+CONT') ?? false
-  const table = {
-    LOW: [NeoCommand.FAN_MODE_LOW, NeoCommand.FAN_MODE_LOW_CONT],
-    MED: [NeoCommand.FAN_MODE_MEDIUM, NeoCommand.FAN_MODE_MEDIUM_CONT],
-    HIGH: [NeoCommand.FAN_MODE_HIGH, NeoCommand.FAN_MODE_HIGH_CONT],
-    AUTO: [NeoCommand.FAN_MODE_AUTO, NeoCommand.FAN_MODE_AUTO_CONT],
-  } as const
-  return table[speed][isCont ? 1 : 0]
-}
-
 export function buildMasterMatterAccessory(
   platform: ActronAirNeoPlatform,
   device: Discovered,
 ): { accessory: MatterAccessory, binding: MatterBinding } {
   const matter = platform.api.matter!
+  const controller = platform.controller
   const uuid = matter.uuid.generate(`matter:${device.id}`)
 
   const limits = thermostatLimits(
-    resolveSetpointBounds(platform.state, 'heat'),
-    resolveSetpointBounds(platform.state, 'cool'),
+    controller.getMasterSetpointBounds('heat'),
+    controller.getMasterSetpointBounds('cool'),
   )
   // FanControl's Auto mode is feature-gated: Homebridge only adds the feature for a
   // fanModeSequence offering Auto, and matter.js rejects fanMode Auto without it - at
@@ -70,12 +61,10 @@ export function buildMasterMatterAccessory(
   const autoFan = fanSpeeds.includes(FanMode.AUTO)
 
   function getSystemMode(): MatterSystemMode {
-    const isOn = platform.state.get<boolean>('UserAirconSettings.isOn')
-    if (!isOn)
+    if (!controller.isMasterOn())
       return MatterSystemMode.Off
 
-    const mode = platform.state.get<string>('UserAirconSettings.Mode')
-    switch (mode) {
+    switch (controller.getMasterClimateMode()) {
       case ClimateMode.HEAT:
         return MatterSystemMode.Heat
       case ClimateMode.COOL:
@@ -90,14 +79,11 @@ export function buildMasterMatterAccessory(
   }
 
   function getFanState(): { fanMode: MatterFanMode, percentSetting: number, percentCurrent: number } {
-    const isOn = platform.state.get<boolean>('UserAirconSettings.isOn')
-    if (!isOn) {
+    if (!controller.isMasterOn()) {
       return { fanMode: MatterFanMode.Off, percentSetting: 0, percentCurrent: 0 }
     }
 
-    const rawFan = platform.state.get<string>('UserAirconSettings.FanMode')
-    const speed = rawFan?.replace('+CONT', '')
-    switch (speed) {
+    switch (controller.getBaseFanSpeed()) {
       case FanMode.LOW:
         return { fanMode: MatterFanMode.Low, percentSetting: 33, percentCurrent: 33 }
       case FanMode.MEDIUM:
@@ -112,12 +98,12 @@ export function buildMasterMatterAccessory(
     }
   }
 
-  const liveTemp = getUsableMasterTemp(platform.state)
+  const liveTemp = controller.getMasterTemperature()
   const initialTemp = liveTemp !== undefined
     ? Math.round(liveTemp * 100)
     : null
-  const initialHeatSetpoint = clampSetpoint(platform.state.get<number>('UserAirconSettings.TemperatureSetpoint_Heat_oC') ?? 20, limits.heat)
-  const initialCoolSetpoint = clampSetpoint(platform.state.get<number>('UserAirconSettings.TemperatureSetpoint_Cool_oC') ?? 24, limits.cool)
+  const initialHeatSetpoint = clampSetpoint(controller.getMasterHeatSetpoint() ?? 20, limits.heat)
+  const initialCoolSetpoint = clampSetpoint(controller.getMasterCoolSetpoint() ?? 24, limits.cool)
 
   const parts: MatterAccessoryPart[] = []
 
@@ -139,58 +125,46 @@ export function buildMasterMatterAccessory(
     handlers: {
       fanControl: {
         fanModeChange: async ({ fanMode }: { fanMode: number }) => {
-          if (!platform.state.cloudConnected) {
-            throw new Error('ActronAir Master Controller is offline')
-          }
-          let cmd: NeoCommand
-          switch (fanMode) {
-            case MatterFanMode.Off:
-              if (platform.state.get<string>('UserAirconSettings.Mode') !== ClimateMode.FAN) {
-                throw new Error('Fan cannot be turned off independently of the system')
-              }
-              cmd = NeoCommand.OFF
-              break
-            case MatterFanMode.Low:
-              cmd = fanSpeedCommand(platform, 'LOW')
-              break
-            case MatterFanMode.Medium:
-              cmd = fanSpeedCommand(platform, 'MED')
-              break
-            case MatterFanMode.High:
-              cmd = fanSpeedCommand(platform, 'HIGH')
-              break
-            case MatterFanMode.Auto:
-            default:
-              cmd = fanSpeedCommand(platform, 'AUTO')
-              break
-          }
-          assertMatterCommandSuccess(platform, await platform.commands.run(cmd))
+          await runMatterControl(platform, async () => {
+            switch (fanMode) {
+              case MatterFanMode.Off:
+                await controller.turnFanOff()
+                break
+              case MatterFanMode.Low:
+                await controller.setMasterFanSpeed(FanMode.LOW)
+                break
+              case MatterFanMode.Medium:
+                await controller.setMasterFanSpeed(FanMode.MEDIUM)
+                break
+              case MatterFanMode.High:
+                await controller.setMasterFanSpeed(FanMode.HIGH)
+                break
+              case MatterFanMode.Auto:
+              default:
+                await controller.setMasterFanSpeed(FanMode.AUTO)
+                break
+            }
+          })
           platform.log.debug(`Matter set Master Fan Mode -> ${fanMode}`)
         },
         percentSettingChange: async ({ percentSetting }: { percentSetting: number | null }) => {
-          if (!platform.state.cloudConnected) {
-            throw new Error('ActronAir Master Controller is offline')
-          }
-          let cmd: NeoCommand
-          if (percentSetting === 0) {
-            if (platform.state.get<string>('UserAirconSettings.Mode') !== ClimateMode.FAN) {
-              throw new Error('Fan cannot be turned off independently of the system')
+          await runMatterControl(platform, async () => {
+            if (percentSetting === 0) {
+              await controller.turnFanOff()
             }
-            cmd = NeoCommand.OFF
-          }
-          else if (percentSetting === null || percentSetting === undefined) {
-            cmd = fanSpeedCommand(platform, 'AUTO')
-          }
-          else if (percentSetting <= 33) {
-            cmd = fanSpeedCommand(platform, 'LOW')
-          }
-          else if (percentSetting <= 66) {
-            cmd = fanSpeedCommand(platform, 'MED')
-          }
-          else {
-            cmd = fanSpeedCommand(platform, 'HIGH')
-          }
-          assertMatterCommandSuccess(platform, await platform.commands.run(cmd))
+            else if (percentSetting === null || percentSetting === undefined) {
+              await controller.setMasterFanSpeed(FanMode.AUTO)
+            }
+            else if (percentSetting <= 33) {
+              await controller.setMasterFanSpeed(FanMode.LOW)
+            }
+            else if (percentSetting <= 66) {
+              await controller.setMasterFanSpeed(FanMode.MEDIUM)
+            }
+            else {
+              await controller.setMasterFanSpeed(FanMode.HIGH)
+            }
+          })
           platform.log.debug(`Matter set Master Fan Percent -> ${percentSetting}`)
         },
       },
@@ -199,7 +173,7 @@ export function buildMasterMatterAccessory(
 
   // Humidity child part
   // Parts are fixed at registration: one added here is the only one update() may target.
-  const liveHumidity = getUsableMasterHumidity(platform.state)
+  const liveHumidity = controller.getMasterHumidity()
   const hasHumidityPart = liveHumidity !== undefined
   if (liveHumidity !== undefined) {
     parts.push({
@@ -236,51 +210,37 @@ export function buildMasterMatterAccessory(
     handlers: {
       thermostat: {
         systemModeChange: async ({ systemMode }: { systemMode: number }) => {
-          if (!platform.state.cloudConnected) {
-            throw new Error('ActronAir Master Controller is offline')
-          }
-          const isOn = platform.state.get<boolean>('UserAirconSettings.isOn')
-          switch (systemMode) {
-            case MatterSystemMode.Off:
-              assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.OFF))
-              break
-            case MatterSystemMode.Auto:
-              if (!isOn)
-                assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.ON))
-              assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.CLIMATE_MODE_AUTO))
-              break
-            case MatterSystemMode.Cool:
-              if (!isOn)
-                assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.ON))
-              assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.CLIMATE_MODE_COOL))
-              break
-            case MatterSystemMode.Heat:
-              if (!isOn)
-                assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.ON))
-              assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.CLIMATE_MODE_HEAT))
-              break
-            case MatterSystemMode.FanOnly:
-              assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.FAN_ONLY_ON))
-              break
-            default:
-              platform.log.debug(`Matter unsupported systemMode: ${systemMode}`)
-          }
+          await runMatterControl(platform, async () => {
+            switch (systemMode) {
+              case MatterSystemMode.Off:
+                await controller.setMasterPower(false)
+                break
+              case MatterSystemMode.Auto:
+                await controller.setMasterClimateMode(ClimateMode.AUTO, { ensureOn: true })
+                break
+              case MatterSystemMode.Cool:
+                await controller.setMasterClimateMode(ClimateMode.COOL, { ensureOn: true })
+                break
+              case MatterSystemMode.Heat:
+                await controller.setMasterClimateMode(ClimateMode.HEAT, { ensureOn: true })
+                break
+              case MatterSystemMode.FanOnly:
+                await controller.setFanOnly(true)
+                break
+              default:
+                platform.log.debug(`Matter unsupported systemMode: ${systemMode}`)
+            }
+          })
           platform.log.debug(`Matter set Master SystemMode -> ${systemMode}`)
         },
         occupiedHeatingSetpointChange: async ({ occupiedHeatingSetpoint }: { occupiedHeatingSetpoint: number }) => {
-          if (!platform.state.cloudConnected) {
-            throw new Error('ActronAir Master Controller is offline')
-          }
           const heatTemp = clampSetpoint(occupiedHeatingSetpoint / 100, limits.heat) / 100
-          assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.HEAT_SET_POINT, { heatTemp }))
+          await runMatterControl(platform, () => controller.setMasterHeatSetpoint(heatTemp))
           platform.log.debug(`Matter set Master Heating Setpoint -> ${heatTemp}`)
         },
         occupiedCoolingSetpointChange: async ({ occupiedCoolingSetpoint }: { occupiedCoolingSetpoint: number }) => {
-          if (!platform.state.cloudConnected) {
-            throw new Error('ActronAir Master Controller is offline')
-          }
           const coolTemp = clampSetpoint(occupiedCoolingSetpoint / 100, limits.cool) / 100
-          assertMatterCommandSuccess(platform, await platform.commands.run(NeoCommand.COOL_SET_POINT, { coolTemp }))
+          await runMatterControl(platform, () => controller.setMasterCoolSetpoint(coolTemp))
           platform.log.debug(`Matter set Master Cooling Setpoint -> ${coolTemp}`)
         },
       },
@@ -295,21 +255,21 @@ export function buildMasterMatterAccessory(
       const all = changed.has('*')
       const thermostatUpdate: Record<string, unknown> = {}
 
-      if (all || changed.has('UserAirconSettings.isOn') || changed.has('UserAirconSettings.Mode')) {
+      if (all || changed.has(NEO_PATHS.user.isOn) || changed.has(NEO_PATHS.user.mode)) {
         thermostatUpdate.systemMode = getSystemMode()
       }
-      if (all || changed.has('UserAirconSettings.TemperatureSetpoint_Heat_oC')) {
-        const heat = platform.state.get<number>('UserAirconSettings.TemperatureSetpoint_Heat_oC')
+      if (all || changed.has(NEO_PATHS.user.heatSetpoint)) {
+        const heat = controller.getMasterHeatSetpoint()
         if (heat !== undefined)
           thermostatUpdate.occupiedHeatingSetpoint = clampSetpoint(heat, limits.heat)
       }
-      if (all || changed.has('UserAirconSettings.TemperatureSetpoint_Cool_oC')) {
-        const cool = platform.state.get<number>('UserAirconSettings.TemperatureSetpoint_Cool_oC')
+      if (all || changed.has(NEO_PATHS.user.coolSetpoint)) {
+        const cool = controller.getMasterCoolSetpoint()
         if (cool !== undefined)
           thermostatUpdate.occupiedCoolingSetpoint = clampSetpoint(cool, limits.cool)
       }
-      if (all || changed.has('MasterInfo.LiveTemp_oC')) {
-        const temp = getUsableMasterTemp(platform.state)
+      if (all || changed.has(NEO_PATHS.master.liveTemp)) {
+        const temp = controller.getMasterTemperature()
         thermostatUpdate.localTemperature = temp !== undefined
           ? Math.round(temp * 100)
           : null
@@ -324,15 +284,15 @@ export function buildMasterMatterAccessory(
         })
       }
 
-      if (all || changed.has('UserAirconSettings.FanMode') || changed.has('UserAirconSettings.isOn')) {
+      if (all || changed.has(NEO_PATHS.user.fanMode) || changed.has(NEO_PATHS.user.isOn)) {
         const fanUpdate = getFanState()
         platform.api.matter?.updateAccessoryState(uuid, 'fanControl', fanUpdate, 'fan').catch((err) => {
           platform.log.debug(`Failed to update Matter master fan state: ${(err as Error).message}`)
         })
       }
 
-      if (hasHumidityPart && (all || changed.has('MasterInfo.LiveHumidity_pc'))) {
-        const hum = getUsableMasterHumidity(platform.state)
+      if (hasHumidityPart && (all || changed.has(NEO_PATHS.master.liveHumidity))) {
+        const hum = controller.getMasterHumidity()
         platform.api.matter?.updateAccessoryState(
           uuid,
           'relativeHumidityMeasurement',

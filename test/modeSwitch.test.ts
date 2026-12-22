@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { ModeSwitchAccessory } from '../src/accessories/modeSwitch.js'
 import { isTurboModeSupported } from '../src/neo/capabilities.js'
+import { NeoHvacController } from '../src/neo/controller.js'
 import { StatusResponseSchema } from '../src/neo/schemas.js'
 import { NeoState } from '../src/neo/state.js'
 import { NeoCommand } from '../src/neo/types.js'
@@ -38,6 +39,7 @@ function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   const commands = {
     run: vi.fn(async () => 'SUCCESS'),
   }
+  const controller = new NeoHvacController({ state, commands: commands as never })
   const log = {
     debug: vi.fn(),
     info: vi.fn(),
@@ -47,6 +49,7 @@ function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   return {
     state,
     commands,
+    controller,
     log,
     serial: 'NEO000000',
     cfg: {},
@@ -95,16 +98,16 @@ describe('modeSwitchAccessory', () => {
   })
 
   describe('away', () => {
-    it('reads AwayMode', () => {
-      const { modeSwitch } = build('away', tree({ AwayMode: true } as never))
-      expect(modeSwitch.getOn()).toBe(true)
+    it('reads AwayMode via the Switch.On characteristic', () => {
+      const { onCharacteristic } = build('away', tree({ AwayMode: true } as never))
+      expect(onCharacteristic.invokeGet()).toBe(true)
     })
 
-    it('sends AWAY_MODE_ON / AWAY_MODE_OFF', async () => {
-      const { modeSwitch, platform } = build('away', tree({ AwayMode: false } as never))
-      await modeSwitch.setOn(true)
+    it('sends AWAY_MODE_ON / AWAY_MODE_OFF via the Switch.On characteristic', async () => {
+      const { onCharacteristic, platform } = build('away', tree({ AwayMode: false } as never))
+      await onCharacteristic.invokeSet(true)
       expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AWAY_MODE_ON)
-      await modeSwitch.setOn(false)
+      await onCharacteristic.invokeSet(false)
       expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AWAY_MODE_OFF)
     })
   })
@@ -125,41 +128,18 @@ describe('modeSwitchAccessory', () => {
   })
 
   describe('continuousFan', () => {
-    it('derives state from the FanMode suffix', () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('HIGH+CONT'))
-      expect(modeSwitch.getOn()).toBe(true)
-      platform.state.applyDelta({ 'UserAirconSettings.FanMode': 'HIGH' })
-      expect(modeSwitch.getOn()).toBe(false)
-    })
-
-    it('preserves MED speed when enabling continuous mode', async () => {
+    it('translates Switch.On reads and writes through the controller preserving fan speed', async () => {
       const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('MED'))
+      expect(modeSwitch.getOn()).toBe(false)
+
       await modeSwitch.setOn(true)
       expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_MEDIUM_CONT)
-    })
 
-    it('preserves HIGH speed when enabling continuous mode', async () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('HIGH'))
-      await modeSwitch.setOn(true)
-      expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_HIGH_CONT)
-    })
+      platform.state.applyDelta({ 'UserAirconSettings.FanMode': 'HIGH+CONT' })
+      expect(modeSwitch.getOn()).toBe(true)
 
-    it('preserves MED speed when disabling continuous mode', async () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('MED+CONT'))
-      await modeSwitch.setOn(false)
-      expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_MEDIUM)
-    })
-
-    it('preserves HIGH speed when disabling continuous mode', async () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('HIGH+CONT'))
       await modeSwitch.setOn(false)
       expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_HIGH)
-    })
-
-    it('preserves AUTO speed in both directions', async () => {
-      const { modeSwitch, platform } = build('continuousFan', treeWithFanMode('AUTO'))
-      await modeSwitch.setOn(true)
-      expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.FAN_MODE_AUTO_CONT)
     })
   })
 

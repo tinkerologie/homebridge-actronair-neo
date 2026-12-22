@@ -6,14 +6,16 @@ import { buildMasterMatterAccessory } from '../src/matter/master.js'
 import { buildOutdoorTempMatterAccessory } from '../src/matter/sensors.js'
 import { buildSwitchMatterAccessory } from '../src/matter/switches.js'
 import { changedLimits } from '../src/matter/thermostat.js'
+import { runMatterControl, toMatterControlError } from '../src/matter/types.js'
 import { buildAfterHoursMatterAccessory } from '../src/matter/valve.js'
 import { buildZoneMatterAccessory } from '../src/matter/zone.js'
+import { NeoControlError, NeoHvacController } from '../src/neo/controller.js'
 import { NeoState } from '../src/neo/state.js'
 import { CommandResult, NeoCommand } from '../src/neo/types.js'
 
 const restStatus = JSON.parse(readFileSync('test/fixtures/rest-status.json', 'utf8'))
 
-function makePlatform(cfgOverrides: Record<string, unknown> = {}) {
+function makePlatform(cfgOverrides: Record<string, unknown> = {}, options: { withMatterStatus?: boolean } = {}) {
   const state = new NeoState()
   state.setCloudConnected(true)
   state.replace(JSON.parse(JSON.stringify(restStatus.lastKnownState)))
@@ -22,6 +24,20 @@ function makePlatform(cfgOverrides: Record<string, unknown> = {}) {
   const registerPlatformAccessories = vi.fn().mockResolvedValue(undefined)
   const unregisterPlatformAccessories = vi.fn().mockResolvedValue(undefined)
   const updatePlatformAccessories = vi.fn().mockResolvedValue(undefined)
+
+  class FakeMatterFailure extends Error { readonly code = 'Failure' }
+  class FakeMatterTimeout extends Error { readonly code = 'Timeout' }
+  class FakeMatterInvalidInState extends Error { readonly code = 'InvalidInState' }
+  class FakeMatterInvalidAction extends Error { readonly code = 'InvalidAction' }
+
+  const matterStatus = options.withMatterStatus
+    ? {
+        Failure: FakeMatterFailure,
+        Timeout: FakeMatterTimeout,
+        InvalidInState: FakeMatterInvalidInState,
+        InvalidAction: FakeMatterInvalidAction,
+      }
+    : undefined
 
   const matterApi = {
     uuid: {
@@ -35,6 +51,9 @@ function makePlatform(cfgOverrides: Record<string, unknown> = {}) {
       OnOffSwitch: { name: 'OnOffSwitch' },
       WaterValve: { name: 'WaterValve' },
     },
+    ...(matterStatus
+      ? { status: matterStatus }
+      : {}),
     updateAccessoryState,
     registerPlatformAccessories,
     unregisterPlatformAccessories,
@@ -52,6 +71,7 @@ function makePlatform(cfgOverrides: Record<string, unknown> = {}) {
     run: vi.fn().mockResolvedValue(CommandResult.SUCCESS),
     syncEnabledZones: vi.fn(),
   } as unknown as CommandQueue
+  const controller = new NeoHvacController({ state, commands })
 
   const platform = {
     api: {
@@ -69,6 +89,7 @@ function makePlatform(cfgOverrides: Record<string, unknown> = {}) {
     log,
     state,
     commands,
+    controller,
     serial: 'NEO123456',
     capabilities: {
       model: 'ActronAir Neo Test Model',
@@ -875,5 +896,73 @@ describe('restored Matter thermostat limits (one transactional write)', () => {
     binding.update(new Set(['*']))
     for (const call of matterApi.updateAccessoryState.mock.calls)
       expect(Object.keys(call[2] as object).some(k => k.endsWith('SetpointLimit'))).toBe(false)
+  })
+})
+
+describe('matter protocol status error translation (Homebridge 2.5+ and 2.0-2.4 fallback)', () => {
+  it('maps NeoControlError reasons to api.matter.status protocol error classes on Homebridge 2.5+', async () => {
+    const { platform, matterApi, commands } = makePlatform({}, { withMatterStatus: true })
+    const status = (matterApi as unknown as {
+      status: {
+        Failure: new (msg: string) => Error
+        Timeout: new (msg: string) => Error
+        InvalidInState: new (msg: string) => Error
+        InvalidAction: new (msg: string) => Error
+      }
+    }).status
+
+    const { accessory: masterAcc } = buildMasterMatterAccessory(platform, {
+      id: 'NEO123456',
+      displayName: 'Air Conditioner',
+      kind: 'master',
+    })
+    const { accessory: switchAcc } = buildSwitchMatterAccessory(platform, {
+      id: 'neo-away-mode',
+      displayName: 'Away Mode',
+      kind: 'away',
+    }, 'away')
+    const { accessory: valveAcc } = buildAfterHoursMatterAccessory(platform, {
+      id: 'neo-after-hours-mode',
+      displayName: 'After Hours',
+      kind: 'afterHours',
+    })
+
+    // invalid-state -> status.InvalidInState (turning fan off while in COOL mode)
+    const fanHandlers = masterAcc.parts!.find(p => p.id === 'fan')!.handlers!.fanControl!
+    await expect(fanHandlers.fanModeChange!({ fanMode: 0 })).rejects.toBeInstanceOf(status.InvalidInState)
+
+    // offline -> status.Failure
+    ;(platform as { state: NeoState }).state.setCloudConnected(false)
+    await expect(switchAcc.handlers!.onOff!.on!()).rejects.toBeInstanceOf(status.Failure)
+    await expect(valveAcc.handlers!.valveConfigurationAndControl!.close!()).rejects.toBeInstanceOf(status.Failure)
+
+    // rejected (FAILURE) -> status.Failure
+    ;(platform as { state: NeoState }).state.setCloudConnected(true)
+    commands.run.mockResolvedValueOnce(CommandResult.FAILURE)
+    await expect(switchAcc.handlers!.onOff!.off!()).rejects.toBeInstanceOf(status.Failure)
+
+    // timeout & invalid-value -> status.Timeout & status.InvalidAction
+    expect(toMatterControlError(platform, new NeoControlError('timeout', 'timed out'))).toBeInstanceOf(status.Timeout)
+    expect(toMatterControlError(platform, new NeoControlError('invalid-value', 'bad input'))).toBeInstanceOf(status.InvalidAction)
+  })
+
+  it('falls back safely to plain Error when api.matter.status is unavailable (Homebridge 2.0-2.4)', async () => {
+    const { platform } = makePlatform({}, { withMatterStatus: false })
+    const { accessory: switchAcc } = buildSwitchMatterAccessory(platform, {
+      id: 'neo-away-mode',
+      displayName: 'Away Mode',
+      kind: 'away',
+    }, 'away')
+    ;(platform as { state: NeoState }).state.setCloudConnected(false)
+
+    await expect(switchAcc.handlers!.onOff!.on!()).rejects.toThrow('ActronAir Master Controller is offline')
+    expect(toMatterControlError(platform, new NeoControlError('timeout', 'timed out'))).toBeInstanceOf(Error)
+    expect(toMatterControlError(platform, new NeoControlError('invalid-state', 'bad state'))).toBeInstanceOf(Error)
+    expect(toMatterControlError(platform, new NeoControlError('invalid-value', 'bad value'))).toBeInstanceOf(Error)
+
+    const unexpected = new TypeError('unexpected bug')
+    await expect(runMatterControl(platform, async () => {
+      throw unexpected
+    })).rejects.toBe(unexpected)
   })
 })

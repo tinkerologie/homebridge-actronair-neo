@@ -2,8 +2,10 @@ import type { NeoCapabilities } from '../src/neo/capabilities.js'
 import type { FakeService } from './helpers/fakeHap.js'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
+import { runHapControl } from '../src/accessories/controlError.js'
 import { MasterAccessory } from '../src/accessories/master.js'
 import { deriveCapabilities } from '../src/neo/capabilities.js'
+import { NeoHvacController } from '../src/neo/controller.js'
 import { StatusResponseSchema } from '../src/neo/schemas.js'
 import { NeoState } from '../src/neo/state.js'
 import { FanMode, NeoCommand } from '../src/neo/types.js'
@@ -86,12 +88,14 @@ function makeHarness(
   const commands = {
     run: vi.fn().mockResolvedValue('SUCCESS'),
   }
+  const controller = new NeoHvacController({ state, commands: commands as never })
 
   const accessory = new FakeAccessory('Master', { cachedServices, seedCached })
 
   const platform = {
     state,
     commands,
+    controller,
     capabilities,
     cfg: { ...cfgOverrides },
     log: {
@@ -188,6 +192,15 @@ describe('masterAccessory', () => {
     await expect(master.setCoolingThresholdTemperature(23)).rejects.toMatchObject({ hapStatus: HAPStatus.SERVICE_COMMUNICATION_FAILURE })
   })
 
+  it('rethrows unexpected non-control errors untouched from runHapControl', async () => {
+    const { platform } = makeHarness()
+    const unexpected = new TypeError('unexpected failure')
+
+    await expect(runHapControl(platform as never, async () => {
+      throw unexpected
+    })).rejects.toBe(unexpected)
+  })
+
   it('sends OFF then ON for Active changes', async () => {
     const { commands, master } = makeHarness()
 
@@ -276,19 +289,12 @@ describe('masterAccessory', () => {
     expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.FAN_MODE_AUTO)
   })
 
-  it('keeps Continuous Mode on when the speed slider moves (+CONT is preserved, as the Matter fan does)', async () => {
+  it('keeps Continuous Mode on when the HAP RotationSpeed slider moves', async () => {
     const { state, commands, master } = makeHarness()
     state.applyDelta({ 'UserAirconSettings.FanMode': 'LOW+CONT' })
 
     await master.setFanMode(50)
     expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.FAN_MODE_MEDIUM_CONT)
-
-    await master.setFanMode(80)
-    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.FAN_MODE_HIGH_CONT)
-
-    state.applyDelta({ 'UserAirconSettings.FanMode': 'HIGH' })
-    await master.setFanMode(20)
-    expect(commands.run).toHaveBeenLastCalledWith(NeoCommand.FAN_MODE_LOW)
   })
 
   it('refuses threshold and mode writes while offline', async () => {

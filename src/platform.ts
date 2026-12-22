@@ -23,6 +23,7 @@ import { buildMatterAccessory } from './matter/mapping.js'
 import { NeoAuth, NeoAuthRevokedError } from './neo/auth.js'
 import { deriveCapabilities } from './neo/capabilities.js'
 import { CommandQueue } from './neo/commands.js'
+import { NeoHvacController } from './neo/controller.js'
 import { NeoMqtt } from './neo/mqtt.js'
 import { NeoNoStatusError, NeoRest } from './neo/rest.js'
 import { NeoState } from './neo/state.js'
@@ -101,6 +102,7 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
 
   public serial = ''
   public commands!: CommandQueue
+  public controller!: NeoHvacController
   /** Derived once per successful status fetch — see discoverDevices()/poll(). */
   public capabilities?: NeoCapabilities
   private rest!: NeoRest
@@ -295,6 +297,10 @@ export class ActronAirNeoPlatform implements DynamicPlatformPlugin {
         rest: this.rest,
         serial: this.serial,
         log: this.log,
+      })
+      this.controller = new NeoHvacController({
+        state: this.state,
+        commands: this.commands,
       })
       this.commands.syncEnabledZones(status.lastKnownState.UserAirconSettings.EnabledZones)
       this.startPush()

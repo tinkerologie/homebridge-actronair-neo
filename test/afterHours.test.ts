@@ -2,6 +2,7 @@ import type { StatusTree } from '../src/neo/schemas.js'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it, vi } from 'vitest'
 import { AfterHoursAccessory } from '../src/accessories/afterHours.js'
+import { NeoHvacController } from '../src/neo/controller.js'
 import { StatusResponseSchema } from '../src/neo/schemas.js'
 import { NeoState } from '../src/neo/state.js'
 import { NeoCommand } from '../src/neo/types.js'
@@ -36,6 +37,7 @@ function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   const commands = {
     run: vi.fn(async () => 'SUCCESS'),
   }
+  const controller = new NeoHvacController({ state, commands: commands as never })
   const log = {
     debug: vi.fn(),
     info: vi.fn(),
@@ -45,6 +47,7 @@ function makePlatform(initialTree: StatusTree, cloudConnected = true) {
   return {
     state,
     commands,
+    controller,
     log,
     serial: 'NEO000000',
     cfg: {},
@@ -76,22 +79,23 @@ describe('afterHoursAccessory', () => {
     expect(info.getCharacteristic(FakeCharacteristicTokens.SerialNumber).value).toBe('NEO000000-after-hours')
   })
 
-  it('reads AfterHours.Enabled', () => {
-    const { afterHours } = build(tree({ Enabled: true }))
-    expect(afterHours.getActive()).toBe(1)
+  it('reads AfterHours.Enabled via Active and InUse characteristics', () => {
+    const { active, service } = build(tree({ Enabled: true }))
+    expect(active.invokeGet()).toBe(1)
+    expect(service.getCharacteristic(FakeCharacteristicTokens.InUse).invokeGet()).toBe(1)
   })
 
-  it('sends AFTER_HOURS_ON / AFTER_HOURS_OFF', async () => {
-    const { afterHours, platform } = build(tree({ Enabled: false }))
-    await afterHours.setActive(true)
+  it('sends AFTER_HOURS_ON / AFTER_HOURS_OFF via Active characteristic', async () => {
+    const { active, platform } = build(tree({ Enabled: false }))
+    await active.invokeSet(1)
     expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AFTER_HOURS_ON)
-    await afterHours.setActive(false)
+    await active.invokeSet(0)
     expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AFTER_HOURS_OFF)
   })
 
-  it('reads AfterHours.Duration converted from wire minutes to HomeKit seconds', () => {
-    const { afterHours } = build(tree({ Duration: 120 }))
-    expect(afterHours.getDuration()).toBe(7200)
+  it('reads AfterHours.Duration converted from wire minutes to HomeKit seconds via SetDuration', () => {
+    const { duration } = build(tree({ Duration: 120 }))
+    expect(duration.invokeGet()).toBe(7200)
   })
 
   it('exposes the SetDuration characteristic with range 1800-28800 seconds, step 1800 (30-480 min, step 30)', () => {
@@ -99,9 +103,9 @@ describe('afterHoursAccessory', () => {
     expect(duration.props).toEqual({ minValue: 1800, maxValue: 28800, minStep: 1800 })
   })
 
-  it('sends AFTER_HOURS_DURATION with the value converted from HomeKit seconds to wire minutes', async () => {
-    const { afterHours, platform } = build(tree({ Duration: 120 }))
-    await afterHours.setDuration(14400) // 240 minutes
+  it('sends AFTER_HOURS_DURATION with the value converted from HomeKit seconds to wire minutes via SetDuration', async () => {
+    const { duration, platform } = build(tree({ Duration: 120 }))
+    await duration.invokeSet(14400) // 240 minutes
     expect(platform.commands.run).toHaveBeenCalledWith(NeoCommand.AFTER_HOURS_DURATION, { duration: 240 })
   })
 
